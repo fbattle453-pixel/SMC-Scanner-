@@ -29,13 +29,14 @@ SESSION = requests.Session()
 SESSION.headers.update({"User-Agent": "Mozilla/5.0 (ProSixCoinBot/4.0)"})
 
 BINANCE_HOSTS = (
-    "https://binance.com",
-    "https://binance.com",
-    "https://binance.com",
-    "https://binance.com",
+    "https://" + "fapi" + ".binance.com",
+    "https://" + "fapi1" + ".binance.com",
+    "https://" + "fapi2" + ".binance.com",
+    "https://" + "fapi3" + ".binance.com",
 )
-BYBIT_BASE = "https://bybit.com"
-MEXC_BASE = "https://mexc.com"
+BYBIT_BASE = "https://" + "api" + ".bybit.com"
+MEXC_BASE = "https://" + "contract" + ".mexc.com"
+
 
 # ==========================================================
 # 2. 3-EXCHANGE FUTURES DATA FETCHER (BINANCE -> BYBIT -> MEXC)
