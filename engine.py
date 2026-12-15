@@ -26,7 +26,7 @@ MAX_SL_PCT = 0.0165   # 1.65% hard cap (~49.5% ROE max loss, safe from liquidati
 MIN_RR_RATIO = 1.45   # Minimum Reward-to-Risk ratio required after 1h wall trim
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Mozilla/5.0 (ProSixCoinBot/4.0)"})
+SESSION.headers.update({"User-Agent": "Mozilla/5.0 (ProSixCoinBot/4.2)"})
 
 BINANCE_HOSTS = (
     "https://" + "fapi" + ".binance.com",
@@ -36,7 +36,6 @@ BINANCE_HOSTS = (
 )
 BYBIT_BASE = "https://" + "api" + ".bybit.com"
 MEXC_BASE = "https://" + "contract" + ".mexc.com"
-
 
 # ==========================================================
 # 2. 3-EXCHANGE FUTURES DATA FETCHER (BINANCE -> BYBIT -> MEXC)
@@ -77,62 +76,65 @@ def _get_mexc_json(endpoint: str, params: dict = None, timeout: float = 3.5):
     return None
 
 def fetch_klines(symbol: str, interval: str, limit: int = 120) -> pd.DataFrame:
-    # 1. Primary: Binance Futures Mirrors
-    data = _get_binance_json("/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": limit})
-    if data and isinstance(data, list) and len(data) >= 30:
-        cols = (
-            "open_time", "open", "high", "low", "close", "volume",
-            "close_time", "quote_vol", "trades", "taker_buy_base",
-            "taker_buy_quote", "ignore"
+    for _ in range(2):
+        # 1. Primary: Binance Futures Mirrors
+        data = _get_binance_json("/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": limit})
+        if data and isinstance(data, list) and len(data) >= 30:
+            cols = (
+                "open_time", "open", "high", "low", "close", "volume",
+                "close_time", "quote_vol", "trades", "taker_buy_base",
+                "taker_buy_quote", "ignore"
+            )
+            df = pd.DataFrame(data, columns=cols)
+            for c in ("open", "high", "low", "close", "volume", "quote_vol", "taker_buy_base"):
+                df[c] = df[c].astype(float)
+            df["open_time"] = pd.to_datetime(df["open_time"], unit="ms")
+            return df
+
+        # 2. Secondary: Bybit V5 Linear Perpetuals
+        bybit_map = {"5m": "5", "15m": "15", "1h": "60"}
+        res = _get_bybit_json(
+            "/v5/market/kline",
+            {"category": "linear", "symbol": symbol, "interval": bybit_map.get(interval, "5"), "limit": limit},
         )
-        df = pd.DataFrame(data, columns=cols)
-        for c in ("open", "high", "low", "close", "volume", "quote_vol", "taker_buy_base"):
-            df[c] = df[c].astype(float)
-        df["open_time"] = pd.to_datetime(df["open_time"], unit="ms")
-        return df
+        rows = res.get("list", ()) if res else ()
+        if rows and len(rows) >= 30:
+            rows = list(reversed(rows))
+            df = pd.DataFrame(rows, columns=("open_time", "open", "high", "low", "close", "volume", "quote_vol"))
+            for c in ("open", "high", "low", "close", "volume", "quote_vol"):
+                df[c] = df[c].astype(float)
+            df["open_time"] = pd.to_datetime(df["open_time"].astype(np.int64), unit="ms")
+            bar_range = (df["high"] - df["low"]).replace(0, np.nan)
+            buy_share = ((df["close"] - df["low"]) / bar_range).clip(0.15, 0.85).fillna(0.5)
+            df["taker_buy_base"] = df["volume"] * buy_share
+            return df
 
-    # 2. Secondary: Bybit V5 Linear Perpetuals
-    bybit_map = {"5m": "5", "15m": "15", "1h": "60"}
-    res = _get_bybit_json(
-        "/v5/market/kline",
-        {"category": "linear", "symbol": symbol, "interval": bybit_map.get(interval, "5"), "limit": limit},
-    )
-    rows = res.get("list", ()) if res else ()
-    if rows and len(rows) >= 30:
-        rows = list(reversed(rows))
-        df = pd.DataFrame(rows, columns=("open_time", "open", "high", "low", "close", "volume", "quote_vol"))
-        for c in ("open", "high", "low", "close", "volume", "quote_vol"):
-            df[c] = df[c].astype(float)
-        df["open_time"] = pd.to_datetime(df["open_time"].astype(np.int64), unit="ms")
-        bar_range = (df["high"] - df["low"]).replace(0, np.nan)
-        buy_share = ((df["close"] - df["low"]) / bar_range).clip(0.15, 0.85).fillna(0.5)
-        df["taker_buy_base"] = df["volume"] * buy_share
-        return df
+        # 3. Tertiary: MEXC Futures Perpetuals
+        mexc_map = {"5m": "Min5", "15m": "Min15", "1h": "Min60"}
+        sec_map = {"5m": 300, "15m": 900, "1h": 3600}
+        mexc_sym = _to_mexc_symbol(symbol)
+        now_sec = int(time.time())
+        start_sec = now_sec - (limit * sec_map.get(interval, 300))
+        m_data = _get_mexc_json(
+            f"/api/v1/contract/kline/{mexc_sym}",
+            {"interval": mexc_map.get(interval, "Min5"), "start": start_sec, "end": now_sec},
+        )
+        if m_data and isinstance(m_data, dict) and len(m_data.get("close", ())) >= 30:
+            df = pd.DataFrame({
+                "open_time": pd.to_datetime(m_data.get("time"), unit="s"),
+                "open": pd.Series(m_data.get("open"), dtype=float),
+                "high": pd.Series(m_data.get("high"), dtype=float),
+                "low": pd.Series(m_data.get("low"), dtype=float),
+                "close": pd.Series(m_data.get("close"), dtype=float),
+                "volume": pd.Series(m_data.get("vol"), dtype=float),
+                "quote_vol": pd.Series(m_data.get("amount", m_data.get("vol")), dtype=float),
+            })
+            bar_range = (df["high"] - df["low"]).replace(0, np.nan)
+            buy_share = ((df["close"] - df["low"]) / bar_range).clip(0.15, 0.85).fillna(0.5)
+            df["taker_buy_base"] = df["volume"] * buy_share
+            return df
 
-    # 3. Tertiary: MEXC Futures Perpetuals
-    mexc_map = {"5m": "Min5", "15m": "Min15", "1h": "Min60"}
-    sec_map = {"5m": 300, "15m": 900, "1h": 3600}
-    mexc_sym = _to_mexc_symbol(symbol)
-    now_sec = int(time.time())
-    start_sec = now_sec - (limit * sec_map.get(interval, 300))
-    m_data = _get_mexc_json(
-        f"/api/v1/contract/kline/{mexc_sym}",
-        {"interval": mexc_map.get(interval, "Min5"), "start": start_sec, "end": now_sec},
-    )
-    if m_data and isinstance(m_data, dict) and len(m_data.get("close", ())) >= 30:
-        df = pd.DataFrame({
-            "open_time": pd.to_datetime(m_data.get("time"), unit="s"),
-            "open": pd.Series(m_data.get("open"), dtype=float),
-            "high": pd.Series(m_data.get("high"), dtype=float),
-            "low": pd.Series(m_data.get("low"), dtype=float),
-            "close": pd.Series(m_data.get("close"), dtype=float),
-            "volume": pd.Series(m_data.get("vol"), dtype=float),
-            "quote_vol": pd.Series(m_data.get("amount", m_data.get("vol")), dtype=float),
-        })
-        bar_range = (df["high"] - df["low"]).replace(0, np.nan)
-        buy_share = ((df["close"] - df["low"]) / bar_range).clip(0.15, 0.85).fillna(0.5)
-        df["taker_buy_base"] = df["volume"] * buy_share
-        return df
+        time.sleep(0.35)
 
     return pd.DataFrame()
 def fetch_oi_delta(symbol: str) -> float:
@@ -235,7 +237,7 @@ def fetch_orderbook_metrics(symbol: str) -> dict:
     return {"spread_pct": 999.0, "bid_ask_ratio": 1.0}
 
 def fetch_coin_bundle(symbol: str) -> dict:
-    with ThreadPoolExecutor(max_workers=7) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         f_5m = pool.submit(fetch_klines, symbol, "5m", 120)
         f_15m = pool.submit(fetch_klines, symbol, "15m", 100)
         f_1h = pool.submit(fetch_klines, symbol, "1h", 80)
@@ -254,8 +256,9 @@ def fetch_coin_bundle(symbol: str) -> dict:
             "top_ls_ratio": f_top.result(),
             "orderbook": f_book.result(),
         }
+
 # ==========================================================
-# 3. TECHNICAL INDICATORS & ORDER-FLOW METRICS
+# 3. TECHNICAL INDICATORS & BTC MASTER REGIME GUARD
 # ==========================================================
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty or len(df) < 30:
@@ -266,32 +269,24 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     high = df["high"]
     low = df["low"]
 
-    # EMAs
     df["ema_9"] = close.ewm(span=9, adjust=False).mean()
     df["ema_21"] = close.ewm(span=21, adjust=False).mean()
     df["ema_50"] = close.ewm(span=50, adjust=False).mean()
 
-    # RSI (14)
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
     loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
     rs = gain / loss.replace(0, np.nan)
     df["rsi"] = 100.0 - (100.0 / (1.0 + rs))
 
-    # ATR (14)
     prev_close = close.shift(1)
     tr = pd.concat(
-        (
-            high - low,
-            (high - prev_close).abs(),
-            (low - prev_close).abs(),
-        ),
+        (high - low, (high - prev_close).abs(), (low - prev_close).abs()),
         axis=1,
     ).max(axis=1)
     df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
     df["atr_pct"] = df["atr"] / close
 
-    # ADX (14)
     up_move = high.diff()
     down_move = -low.diff()
     plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
@@ -305,7 +300,6 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["plus_di"] = plus_di.fillna(0.0)
     df["minus_di"] = minus_di.fillna(0.0)
 
-    # Relative Volume (RVOL) & Taker Order-Flow Delta
     vol_ma = df["volume"].rolling(20).mean().replace(0, np.nan)
     df["rvol"] = (df["volume"] / vol_ma).fillna(1.0)
 
@@ -313,7 +307,6 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["taker_buy_ratio"] = (df["taker_buy_base"] / df["volume"].replace(0, np.nan)).fillna(0.5)
     df["net_delta_vol"] = df["taker_buy_base"] - taker_sell
 
-    # Intraday VWAP (rolling 48 bars on 5m = 4 hours anchor)
     typical_price = (high + low + close) / 3.0
     pv = (typical_price * df["volume"]).rolling(48, min_periods=10).sum()
     vol_sum = df["volume"].rolling(48, min_periods=10).sum().replace(0, np.nan)
@@ -321,9 +314,6 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     return df
 
-# ==========================================================
-# 4. LAYER 7: BTC MASTER REGIME CIRCUIT BREAKER
-# ==========================================================
 def check_btc_regime() -> dict:
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_5m = pool.submit(fetch_klines, BTC_SYMBOL, "5m", 80)
@@ -363,7 +353,7 @@ def check_btc_regime() -> dict:
         "btc_adx": btc_adx,
     }
 # ==========================================================
-# 5. DYNAMIC 30X ISOLATED SL/TP & 7-LAYER EVALUATOR
+# 4. DYNAMIC 30X ISOLATED SL/TP & 7-LAYER EVALUATOR
 # ==========================================================
 def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = DEFAULT_LEVERAGE) -> dict:
     symbol = bundle["symbol"]
@@ -541,14 +531,14 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     }
 
 # ==========================================================
-# 6. MASTER 6-COIN SCANNER (FIRES ONLY #1 BEST SIGNAL)
+# 5. MASTER 6-COIN SCANNER (PACED CONCURRENCY)
 # ==========================================================
 def run_six_coin_scan(margin: float = DEFAULT_MARGIN, leverage: int = DEFAULT_LEVERAGE) -> dict:
     start_ts = time.time()
 
     btc_status = check_btc_regime()
 
-    with ThreadPoolExecutor(max_workers=6) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         bundles = list(pool.map(fetch_coin_bundle, SYMBOLS))
 
     evaluations = list()
