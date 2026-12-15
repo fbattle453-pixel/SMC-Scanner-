@@ -31,12 +31,12 @@ if "last_scan_data" not in st.session_state:
 # ==========================================================
 # 2. TELEGRAM ALERT HELPER
 # ==========================================================
-def send_telegram_message(text: str) -> tuple[bool, str]:
+def send_telegram_message(text: str) -> tuple:
     token = st.secrets.get("TELEGRAM_BOT_TOKEN", "")
     chat_id = st.secrets.get("TELEGRAM_CHAT_ID", "")
     if not token or not chat_id:
         return False, "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Streamlit Secrets."
-    url = f"https://telegram.org{token}/sendMessage"
+    url = "https://" + "api" + ".telegram.org/bot" + f"{token}/sendMessage"
     try:
         resp = requests.post(
             url,
@@ -69,9 +69,8 @@ def format_signal_telegram(sig: dict, margin: float, leverage: int, pkt_str: str
 with st.sidebar:
     st.markdown("## ⚙️ 30x Isolated Controls")
 
-    # Prominent Start / Stop Scanner Control
     if st.session_state.scanner_active:
-        st.success("🟢 **Scanner Status: RUNNING (Every 15s)**")
+        st.success("🟢 **Scanner Status: RUNNING (Every 25s)**")
         if st.button("⏹️ Stop Scanner", use_container_width=True, type="primary"):
             st.session_state.scanner_active = False
             st.rerun()
@@ -92,7 +91,7 @@ with st.sidebar:
     )
     leverage = st.selectbox(
         "Leverage (Isolated)",
-        options=[20, 30],
+        options=(20, 30),
         index=1,
     )
     pos_size = margin * leverage
@@ -118,7 +117,6 @@ with st.sidebar:
 
     st.divider()
 
-    # Bold Best Practical Routine Box in Sidebar
     st.markdown("### 🕒 Best Practical Routine")
     st.info(
         "• **Prime Window to Watch:** Focus on **01:00 PM – 07:10 PM PKT** and **07:50 PM – 12:00 AM PKT**—that is when **80%+** of your high-probability 30x setups will trigger.\n\n"
@@ -152,7 +150,7 @@ st.markdown(
 # 6. RUN SCAN OR SHOW PAUSED STATE
 # ==========================================================
 if not st.session_state.scanner_active:
-    st.warning("⏹️ **Scanner is currently STOPPED.** Click **▶️ Start Live Scanner** in the left sidebar whenever you want to resume live 15-second scanning.")
+    st.warning("⏹️ **Scanner is currently STOPPED.** Click **▶️ Start Live Scanner** in the left sidebar whenever you want to resume live scanning.")
     scan_data = st.session_state.last_scan_data
 elif shield_blocked:
     reason_txt = "US-Open Whipsaw Window (07:15 PM – 07:45 PM PKT)" if in_us_open_whipsaw else "Daily Funding/Rollover Window (04:50 AM – 05:15 AM PKT)"
@@ -168,7 +166,7 @@ if scan_data:
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("PKT Clock", pkt_time_str, pkt_day_str)
     m2.metric("BTC Master Filter", f"${btc['btc_price']:,.1f}", btc["reason"])
-    m3.metric("Scanner State", "ACTIVE (15s)" if st.session_state.scanner_active else "STOPPED", f"{scan_data['scan_seconds']}s scan")
+    m3.metric("Scanner State", "ACTIVE (25s)" if st.session_state.scanner_active else "STOPPED", f"{scan_data['scan_seconds']}s scan")
     m4.metric("Risk Preset", f"${margin:.0f} @ {leverage}x", f"${pos_size:,.0f} Notional")
 
     st.divider()
@@ -199,7 +197,7 @@ if scan_data:
     st.divider()
     st.subheader("📊 Live 6-Coin 7-Layer Filter Status")
 
-    rows = []
+    rows = list()
     for r in scan_data["all_results"]:
         rows.append({
             "Pair": r["symbol"],
@@ -218,5 +216,5 @@ if scan_data:
 # 7. AUTO-REFRESH LOOP (ONLY WHEN SCANNER IS ACTIVE)
 # ==========================================================
 if st.session_state.scanner_active:
-    time.sleep(15)
+    time.sleep(25)
     st.rerun()
