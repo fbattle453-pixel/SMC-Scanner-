@@ -111,7 +111,6 @@ def build_signal_telegram_text(sig: dict, margin: float, leverage: int, pkt_time
         f"📈 <b>Data Proof:</b> 5m ADX {sig['adx_5m']:.1f} | RVOL {sig['rvol']:.2f}x | Taker Flow {sig['taker_pct']:.1f}% | OI {sig['oi_delta']:+.2f}%\n"
         f"🕒 {pkt_time}"
     )
-
 # ==========================================================
 # 4. SIDEBAR CONTROLS ($20 ISOLATED | 30X LEVERAGE)
 # ==========================================================
@@ -266,5 +265,3 @@ if st.session_state.signal_history:
 if auto_scan:
     time.sleep(15)
     st.rerun()
-
-
