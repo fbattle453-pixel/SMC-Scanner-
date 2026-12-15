@@ -23,7 +23,6 @@ if "signal_history" not in st.session_state:
 if "last_scan" not in st.session_state:
     st.session_state.last_scan = None
 
-
 # ==========================================================
 # 2. PKT SESSION & ROLLOVER SHIELDS
 # ==========================================================
@@ -52,7 +51,7 @@ def get_pkt_guard_status() -> dict:
     # Optimal Liquidity Windows Note
     if 13 <= hour <= 18 or (hour == 19 and minute > 45) or (20 <= hour <= 23):
         session_label = "ACTIVE (Prime London / NY Liquidity)"
-    elif hour in:
+    elif hour == 0 or hour == 1:
         session_label = "ACTIVE (Late NY Session)"
     else:
         session_label = "ACTIVE (Off-Peak Asian Session — Extra Strict)"
@@ -62,7 +61,6 @@ def get_pkt_guard_status() -> dict:
         "time_str": time_str,
         "status": session_label,
     }
-
 
 # ==========================================================
 # 3. TELEGRAM NOTIFICATION SYSTEM
@@ -74,7 +72,8 @@ def send_telegram_message(text: str) -> tuple[bool, str]:
     if not token or not chat_id:
         return False, "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Streamlit Secrets."
 
-    url = f"https://telegram.org{token}/sendMessage"
+    tg_host = "https://" + "api.telegram.org/bot"
+    url = f"{tg_host}{token}/sendMessage"
     payload = {
         "chat_id": chat_id,
         "text": text,
@@ -89,14 +88,12 @@ def send_telegram_message(text: str) -> tuple[bool, str]:
     except Exception as exc:
         return False, f"Request failed: {exc}"
 
-
 def format_price(price: float) -> str:
     if price >= 100:
         return f"{price:,.2f}"
     if price >= 1:
         return f"{price:,.4f}"
     return f"{price:,.5f}"
-
 
 def build_signal_telegram_text(sig: dict, margin: float, leverage: int, pkt_time: str) -> str:
     icon = "🟢" if sig["direction"] == "LONG" else "🔴"
@@ -124,7 +121,7 @@ with st.sidebar:
         value=20.0,
         step=5.0,
     )
-    leverage = st.selectbox("Leverage (Isolated)", options=[30, 20], index=0)
+    leverage = st.selectbox("Leverage (Isolated)", options=(30, 20), index=0)
     st.caption(f"Position Size: **${margin * leverage:,.0f} USDT** | Est. Liq Distance: **~{100/leverage:.2f}%**")
 
     st.divider()
@@ -151,7 +148,6 @@ with st.sidebar:
         "- **Auto-Paused:** 07:15 PM – 07:45 PM PKT (US Open) & `:58–:02` Rollover"
     )
 
-
 # ==========================================================
 # 5. MAIN DASHBOARD HEADER & EXECUTION LOOP
 # ==========================================================
@@ -160,7 +156,7 @@ st.caption("Tracking **SOLUSDT · XRPUSDT · DOGEUSDT · SUIUSDT · BNBUSDT · Z
 
 guard = get_pkt_guard_status()
 
-col_scan_btn, col_status = st.columns([1, 3])
+col_scan_btn, col_status = st.columns((1, 3))
 with col_scan_btn:
     manual_trigger = st.button("🔍 Scan Now", type="primary", use_container_width=True)
 
