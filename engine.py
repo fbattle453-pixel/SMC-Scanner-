@@ -1,1 +1,489 @@
+import time
+import requests
+import numpy as np
+import pandas as pd
+from concurrent.futures import ThreadPoolExecutor
+
+# ==========================================================
+# 1. CORE CONFIGURATION (6 COINS | 30X ISOLATED | $20 MARGIN)
+# ==========================================================
+SYMBOLS = [
+    "SOLUSDT",
+    "XRPUSDT",
+    "DOGEUSDT",
+    "SUIUSDT",
+    "BNBUSDT",
+    "ZECUSDT",
+]
+
+BTC_SYMBOL = "BTCUSDT"
+DEFAULT_MARGIN = 20.0
+DEFAULT_LEVERAGE = 30
+
+# 30x Isolated Safety Bounds (~3.33% liquidation distance)
+MIN_SL_PCT = 0.0085   # 0.85% minimum floor to survive routine wick noise
+MAX_SL_PCT = 0.0165   # 1.65% hard cap (~49.5% ROE max loss, safe from liquidation)
+MIN_RR_RATIO = 1.45   # Minimum Reward-to-Risk ratio required after 1h wall trim
+
+FAPI_BASE = "https://binance.com"
+SESSION = requests.Session()
+SESSION.headers.update({"User-Agent": "ProSixCoinBot/1.0"})
+
+
+# ==========================================================
+# 2. LOW-LATENCY BINANCE FUTURES API HELPERS
+# ==========================================================
+def _get_json(endpoint: str, params: dict, timeout: float = 4.0):
+    try:
+        resp = SESSION.get(f"{FAPI_BASE}{endpoint}", params=params, timeout=timeout)
+        if resp.status_code == 200:
+            return resp.json()
+    except Exception:
+        pass
+    return None
+
+
+def fetch_klines(symbol: str, interval: str, limit: int = 120) -> pd.DataFrame:
+    data = _get_json("/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": limit})
+    if not data or len(data) < 30:
+        return pd.DataFrame()
+
+    cols = [
+        "open_time", "open", "high", "low", "close", "volume",
+        "close_time", "quote_vol", "trades", "taker_buy_base",
+        "taker_buy_quote", "ignore"
+    ]
+    df = pd.DataFrame(data, columns=cols)
+    num_cols = ["open", "high", "low", "close", "volume", "quote_vol", "taker_buy_base"]
+    for c in num_cols:
+        df[c] = df[c].astype(float)
+    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms")
+    return df
+
+
+def fetch_oi_delta(symbol: str) -> float:
+    """Layer 3: Returns % change in Open Interest over the last 3x 5m intervals."""
+    data = _get_json("/futures/data/openInterestHist", {"symbol": symbol, "period": "5m", "limit": 4})
+    if not data or len(data) < 2:
+        return 0.0
+    try:
+        old_oi = float(data[0]["sumOpenInterest"])
+        new_oi = float(data[-1]["sumOpenInterest"])
+        if old_oi > 0:
+            return ((new_oi - old_oi) / old_oi) * 100.0
+    except Exception:
+        pass
+    return 0.0
+
+
+def fetch_funding_rate(symbol: str) -> float:
+    """Layer 4: Returns current funding rate as a percentage (e.g., 0.01 = 0.01%)."""
+    data = _get_json("/fapi/v1/premiumIndex", {"symbol": symbol})
+    if not data or "lastFundingRate" not in data:
+        return 0.0
+    try:
+        return float(data["lastFundingRate"]) * 100.0
+    except Exception:
+        return 0.0
+
+
+def fetch_top_trader_ratio(symbol: str) -> float:
+    """Layer 5: Returns Top 20% Trader Long/Short Position Ratio (>1.0 = net long)."""
+    data = _get_json("/futures/data/topLongShortPositionRatio", {"symbol": symbol, "period": "5m", "limit": 1})
+    if not data or len(data) == 0:
+        return 1.0
+    try:
+        return float(data[0]["longShortRatio"])
+    except Exception:
+        return 1.0
+
+
+def fetch_orderbook_metrics(symbol: str) -> dict:
+    """Layer 6: Checks top-10 bid/ask spread % and order book imbalance ratio."""
+    data = _get_json("/fapi/v1/depth", {"symbol": symbol, "limit": 10})
+    if not data or "bids" not in data or "asks" not in data:
+        return {"spread_pct": 999.0, "bid_ask_ratio": 1.0}
+    try:
+        best_bid = float(data["bids"][0][0])
+        best_ask = float(data["asks"][0][0])
+        mid = (best_bid + best_ask) / 2.0
+        spread_pct = ((best_ask - best_bid) / mid) * 100.0 if mid > 0 else 999.0
+
+        bid_vol = sum(float(b[1]) * float(b[0]) for b in data["bids"])
+        ask_vol = sum(float(a[1]) * float(a[0]) for a in data["asks"])
+        bid_ask_ratio = (bid_vol / ask_vol) if ask_vol > 0 else 1.0
+        return {"spread_pct": spread_pct, "bid_ask_ratio": bid_ask_ratio}
+    except Exception:
+        return {"spread_pct": 999.0, "bid_ask_ratio": 1.0}
+
+
+def fetch_coin_bundle(symbol: str) -> dict:
+    """Fetches all 6 coin-specific data layers concurrently."""
+    with ThreadPoolExecutor(max_workers=7) as pool:
+        f_5m = pool.submit(fetch_klines, symbol, "5m", 120)
+        f_15m = pool.submit(fetch_klines, symbol, "15m", 100)
+        f_1h = pool.submit(fetch_klines, symbol, "1h", 80)
+        f_oi = pool.submit(fetch_oi_delta, symbol)
+        f_fund = pool.submit(fetch_funding_rate, symbol)
+        f_top = pool.submit(fetch_top_trader_ratio, symbol)
+        f_book = pool.submit(fetch_orderbook_metrics, symbol)
+
+        return {
+            "symbol": symbol,
+            "df_5m": f_5m.result(),
+            "df_15m": f_15m.result(),
+            "df_1h": f_1h.result(),
+            "oi_delta_pct": f_oi.result(),
+            "funding_pct": f_fund.result(),
+            "top_ls_ratio": f_top.result(),
+            "orderbook": f_book.result(),
+        }
+# ==========================================================
+# 3. TECHNICAL INDICATORS & ORDER-FLOW METRICS
+# ==========================================================
+def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
+    if df.empty or len(df) < 30:
+        return df
+
+    df = df.copy()
+    close = df["close"]
+    high = df["high"]
+    low = df["low"]
+
+    # EMAs
+    df["ema_9"] = close.ewm(span=9, adjust=False).mean()
+    df["ema_21"] = close.ewm(span=21, adjust=False).mean()
+    df["ema_50"] = close.ewm(span=50, adjust=False).mean()
+
+    # RSI (14)
+    delta = close.diff()
+    gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
+    loss = (-delta.clip(upper=0)).ewm(alpha=1 / 14, adjust=False).mean()
+    rs = gain / loss.replace(0, np.nan)
+    df["rsi"] = 100.0 - (100.0 / (1.0 + rs))
+
+    # ATR (14)
+    prev_close = close.shift(1)
+    tr = pd.concat(
+        [
+            high - low,
+            (high - prev_close).abs(),
+            (low - prev_close).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
+    df["atr_pct"] = df["atr"] / close
+
+    # ADX (14)
+    up_move = high.diff()
+    down_move = -low.diff()
+    plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0.0)
+    minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0.0)
+
+    atr_safe = df["atr"].replace(0, np.nan)
+    plus_di = 100.0 * pd.Series(plus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / atr_safe
+    minus_di = 100.0 * pd.Series(minus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / atr_safe
+    dx = (100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(0.0)
+    df["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
+    df["plus_di"] = plus_di.fillna(0.0)
+    df["minus_di"] = minus_di.fillna(0.0)
+
+    # Relative Volume (RVOL) & Taker Order-Flow Delta
+    vol_ma = df["volume"].rolling(20).mean().replace(0, np.nan)
+    df["rvol"] = (df["volume"] / vol_ma).fillna(1.0)
+
+    taker_sell = (df["volume"] - df["taker_buy_base"]).clip(lower=0)
+    df["taker_buy_ratio"] = (df["taker_buy_base"] / df["volume"].replace(0, np.nan)).fillna(0.5)
+    df["net_delta_vol"] = df["taker_buy_base"] - taker_sell
+
+    # Intraday VWAP (rolling 48 bars on 5m = 4 hours anchor)
+    typical_price = (high + low + close) / 3.0
+    pv = (typical_price * df["volume"]).rolling(48, min_periods=10).sum()
+    vol_sum = df["volume"].rolling(48, min_periods=10).sum().replace(0, np.nan)
+    df["vwap"] = (pv / vol_sum).fillna(close)
+
+    return df
+
+
+# ==========================================================
+# 4. LAYER 7: BTC MASTER REGIME CIRCUIT BREAKER
+# ==========================================================
+def check_btc_regime() -> dict:
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        f_5m = pool.submit(fetch_klines, BTC_SYMBOL, "5m", 80)
+        f_15m = pool.submit(fetch_klines, BTC_SYMBOL, "15m", 80)
+        df_5m = add_indicators(f_5m.result())
+        df_15m = add_indicators(f_15m.result())
+
+    if df_5m.empty or df_15m.empty:
+        return {"safe": False, "reason": "BTC data unavailable", "btc_price": 0.0, "btc_adx": 0.0}
+
+    last_5m = df_5m.iloc[-2]
+    last_15m = df_15m.iloc[-2]
+    btc_price = float(df_5m.iloc[-1]["close"])
+    btc_adx = float(last_15m["adx"])
+    candle_move_pct = abs(float(last_5m["close"]) - float(last_5m["open"])) / float(last_5m["open"])
+
+    # Block if BTC is dead flat chop
+    if btc_adx < 19.0 and float(last_5m["adx"]) < 20.0:
+        return {
+            "safe": False,
+            "reason": f"BTC Dead Chop (15m ADX {btc_adx:.1f} < 19)",
+            "btc_price": btc_price,
+            "btc_adx": btc_adx,
+        }
+
+    # Block during sudden news/liquidation shock candles (>1.35% single 5m bar)
+    if candle_move_pct > 0.0135:
+        return {
+            "safe": False,
+            "reason": f"BTC Shock Candle ({candle_move_pct*100:.2f}% in 5m)",
+            "btc_price": btc_price,
+            "btc_adx": btc_adx,
+        }
+
+    return {
+        "safe": True,
+        "reason": f"BTC Active (15m ADX {btc_adx:.1f})",
+        "btc_price": btc_price,
+        "btc_adx": btc_adx,
+    }
+# ==========================================================
+# 5. DYNAMIC 30X ISOLATED SL/TP & 7-LAYER EVALUATOR
+# ==========================================================
+def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = DEFAULT_LEVERAGE) -> dict:
+    symbol = bundle["symbol"]
+    df_5m = add_indicators(bundle["df_5m"])
+    df_15m = add_indicators(bundle["df_15m"])
+    df_1h = add_indicators(bundle["df_1h"])
+
+    if df_5m.empty or df_15m.empty or df_1h.empty:
+        return {"symbol": symbol, "passed": False, "reason": "Incomplete kline data", "score": 0.0}
+
+    # Use last closed 5m candle (-2) for signal confirmation + live price (-1) for entry
+    c5 = df_5m.iloc[-2]
+    live_price = float(df_5m.iloc[-1]["close"])
+    c15 = df_15m.iloc[-2]
+    c1h = df_1h.iloc[-2]
+
+    oi_delta = bundle["oi_delta_pct"]
+    funding = bundle["funding_pct"]
+    top_ls = bundle["top_ls_ratio"]
+    spread_pct = bundle["orderbook"]["spread_pct"]
+    book_ratio = bundle["orderbook"]["bid_ask_ratio"]
+
+    # Layer 6: Spread guard (strictly tighter on large caps, max 0.08% on ZEC)
+    max_spread = 0.08 if symbol == "ZECUSDT" else 0.05
+    if spread_pct > max_spread:
+        return {"symbol": symbol, "passed": False, "reason": f"Wide spread ({spread_pct:.3f}%)", "score": 0.0}
+
+    # Layer 1: Multi-Timeframe Alignment (5m + 15m + 1h)
+    bull_5m = c5["ema_9"] > c5["ema_21"] and live_price > c5["vwap"]
+    bear_5m = c5["ema_9"] < c5["ema_21"] and live_price < c5["vwap"]
+
+    bull_15m = c15["ema_9"] > c15["ema_21"] and c15["close"] > c15["ema_50"]
+    bear_15m = c15["ema_9"] < c15["ema_21"] and c15["close"] < c15["ema_50"]
+
+    bull_1h = c1h["close"] > c1h["ema_21"]
+    bear_1h = c1h["close"] < c1h["ema_21"]
+
+    direction = None
+    if bull_5m and bull_15m and bull_1h:
+        direction = "LONG"
+    elif bear_5m and bear_15m and bear_1h:
+        direction = "SHORT"
+    else:
+        return {"symbol": symbol, "passed": False, "reason": "MTF trend misaligned", "score": 0.0}
+
+    # Trend strength & RSI anti-chasing guard
+    adx_5m = float(c5["adx"])
+    adx_15m = float(c15["adx"])
+    rsi_5m = float(c5["rsi"])
+    rvol = float(c5["rvol"])
+    taker_buy_ratio = float(c5["taker_buy_ratio"])
+
+    if adx_5m < 22.0 or adx_15m < 20.0:
+        return {"symbol": symbol, "passed": False, "reason": f"Weak trend ADX ({adx_5m:.1f}/{adx_15m:.1f})", "score": 0.0}
+
+    if rvol < 1.15:
+        return {"symbol": symbol, "passed": False, "reason": f"Low RVOL ({rvol:.2f}x)", "score": 0.0}
+
+    if direction == "LONG":
+        if rsi_5m > 71.0:
+            return {"symbol": symbol, "passed": False, "reason": f"Overbought RSI ({rsi_5m:.1f})", "score": 0.0}
+        # Layer 2: Taker Order Flow confirmation
+        if taker_buy_ratio < 0.53:
+            return {"symbol": symbol, "passed": False, "reason": f"Weak taker buying ({taker_buy_ratio*100:.1f}%)", "score": 0.0}
+        # Layer 3: Open Interest must not be dumping (avoids short-squeeze traps)
+        if oi_delta < -0.15:
+            return {"symbol": symbol, "passed": False, "reason": f"OI dropping ({oi_delta:.2f}%)", "score": 0.0}
+        # Layer 4: Crowding / Funding guard
+        if funding > 0.04:
+            return {"symbol": symbol, "passed": False, "reason": f"Overheated funding ({funding:.3f}%)", "score": 0.0}
+        # Layer 5: Top Trader positioning guard
+        if top_ls < 0.85:
+            return {"symbol": symbol, "passed": False, "reason": f"Top traders heavily short ({top_ls:.2f})", "score": 0.0}
+    else:
+        if rsi_5m < 29.0:
+            return {"symbol": symbol, "passed": False, "reason": f"Oversold RSI ({rsi_5m:.1f})", "score": 0.0}
+        if taker_buy_ratio > 0.47:
+            return {"symbol": symbol, "passed": False, "reason": f"Weak taker selling ({(1-taker_buy_ratio)*100:.1f}%)", "score": 0.0}
+        if oi_delta < -0.15:
+            return {"symbol": symbol, "passed": False, "reason": f"OI dropping ({oi_delta:.2f}%)", "score": 0.0}
+        if funding < -0.04:
+            return {"symbol": symbol, "passed": False, "reason": f"Extreme negative funding ({funding:.3f}%)", "score": 0.0}
+        if top_ls > 1.25:
+            return {"symbol": symbol, "passed": False, "reason": f"Top traders heavily long ({top_ls:.2f})", "score": 0.0}
+
+    # ==========================================================
+    # 6. DYNAMIC SL & TP BASED ON EXPECTED SIGNAL MOVE (30X)
+    # ==========================================================
+    atr_5m = float(c5["atr"])
+    atr_15m = float(c15["atr"])
+
+    # Expected move multiplier scales with ADX, RVOL, and OI expansion
+    momentum_factor = 1.0
+    if adx_5m >= 32.0:
+        momentum_factor += 0.25
+    elif adx_5m >= 26.0:
+        momentum_factor += 0.12
+
+    if rvol >= 1.80:
+        momentum_factor += 0.25
+    elif rvol >= 1.40:
+        momentum_factor += 0.12
+
+    if oi_delta >= 0.35:
+        momentum_factor += 0.15
+
+    # Structure + ATR Stop Loss
+    recent_15m_low = float(df_15m["low"].iloc[-6:-1].min())
+    recent_15m_high = float(df_15m["high"].iloc[-6:-1].max())
+
+    if direction == "LONG":
+        struct_sl_dist = max(live_price - recent_15m_low, 0.0) + (0.35 * atr_5m)
+        atr_sl_dist = 1.15 * atr_15m
+        raw_sl_pct = max(struct_sl_dist, atr_sl_dist) / live_price
+    else:
+        struct_sl_dist = max(recent_15m_high - live_price, 0.0) + (0.35 * atr_5m)
+        atr_sl_dist = 1.15 * atr_15m
+        raw_sl_pct = max(struct_sl_dist, atr_sl_dist) / live_price
+
+    # Clamp SL to 30x Isolated safety bounds (0.85% floor, 1.65% hard cap)
+    if raw_sl_pct > MAX_SL_PCT:
+        return {"symbol": symbol, "passed": False, "reason": f"SL too wide for 30x ({raw_sl_pct*100:.2f}%)", "score": 0.0}
+
+    sl_pct = max(raw_sl_pct, MIN_SL_PCT)
+
+    # Dynamic TP scales with expected move strength (1.55x to 2.25x SL distance)
+    base_rr = 1.55 * momentum_factor
+    raw_tp_pct = min(sl_pct * base_rr, 0.034)  # Cap single target at 3.4%
+
+    # Room-to-Target check against 1H structure (24-bar high/low)
+    if direction == "LONG":
+        major_res = float(df_1h["high"].iloc[-24:-1].max())
+        room_pct = (major_res - live_price) / live_price
+        if room_pct > 0.005:
+            tp_pct = min(raw_tp_pct, room_pct * 0.90)
+        else:
+            tp_pct = raw_tp_pct
+    else:
+        major_sup = float(df_1h["low"].iloc[-24:-1].min())
+        room_pct = (live_price - major_sup) / live_price
+        if room_pct > 0.005:
+            tp_pct = min(raw_tp_pct, room_pct * 0.90)
+        else:
+            tp_pct = raw_tp_pct
+
+    rr_ratio = tp_pct / sl_pct
+    if rr_ratio < MIN_RR_RATIO:
+        return {"symbol": symbol, "passed": False, "reason": f"Blocked by 1H wall (R:R {rr_ratio:.2f})", "score": 0.0}
+
+    # Exact Price Levels & Estimated Time to TP
+    if direction == "LONG":
+        sl_price = live_price * (1.0 - sl_pct)
+        tp_price = live_price * (1.0 + tp_pct)
+    else:
+        sl_price = live_price * (1.0 + sl_pct)
+        tp_price = live_price * (1.0 - tp_pct)
+
+    # Estimate duration using 5m ATR speed
+    atr_5m_pct = max(atr_5m / live_price, 0.001)
+    est_bars = max(int(round((tp_pct / atr_5m_pct) * 1.4)), 2)
+    est_minutes = min(est_bars * 5, 180)
+
+    # Composite Quality Score (0 - 100) to pick the #1 Best Signal
+    flow_edge = abs(taker_buy_ratio - 0.50) * 200.0  # 0 to 100 scale
+    book_bonus = 5.0 if (direction == "LONG" and book_ratio > 1.1) or (direction == "SHORT" and book_ratio < 0.9) else 0.0
+    score = (
+        min(adx_5m, 45.0) * 0.85
+        + min(rvol, 3.0) * 12.0
+        + min(flow_edge, 30.0)
+        + max(min(oi_delta * 10.0, 12.0), 0.0)
+        + book_bonus
+    )
+
+    move_tier = "HIGH EXPANSION" if momentum_factor >= 1.35 else ("STRONG MOVE" if momentum_factor >= 1.18 else "STANDARD SCALP")
+
+    return {
+        "symbol": symbol,
+        "passed": True,
+        "direction": direction,
+        "move_tier": move_tier,
+        "entry": live_price,
+        "sl": sl_price,
+        "tp": tp_price,
+        "sl_pct": sl_pct * 100.0,
+        "tp_pct": tp_pct * 100.0,
+        "sl_roe": -(sl_pct * leverage * 100.0),
+        "tp_roe": tp_pct * leverage * 100.0,
+        "sl_usd": -(margin * sl_pct * leverage),
+        "tp_usd": margin * tp_pct * leverage,
+        "rr_ratio": rr_ratio,
+        "est_minutes": est_minutes,
+        "adx_5m": adx_5m,
+        "adx_15m": adx_15m,
+        "rvol": rvol,
+        "taker_pct": (taker_buy_ratio if direction == "LONG" else (1.0 - taker_buy_ratio)) * 100.0,
+        "oi_delta": oi_delta,
+        "funding": funding,
+        "score": round(score, 1),
+        "reason": f"PASSED ({move_tier})",
+    }
+
+
+# ==========================================================
+# 7. MASTER 6-COIN SCANNER (FIRES ONLY #1 BEST SIGNAL)
+# ==========================================================
+def run_six_coin_scan(margin: float = DEFAULT_MARGIN, leverage: int = DEFAULT_LEVERAGE) -> dict:
+    start_ts = time.time()
+
+    # Step 1: Check BTC Master Regime first
+    btc_status = check_btc_regime()
+
+    # Step 2: Fetch all 6 coins in parallel (~0.4s total)
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        bundles = list(pool.map(fetch_coin_bundle, SYMBOLS))
+
+    evaluations = []
+    for b in bundles:
+        res = evaluate_coin(b, margin=margin, leverage=leverage)
+        if not btc_status["safe"] and res["passed"]:
+            res["passed"] = False
+            res["reason"] = f"Paused: {btc_status['reason']}"
+        evaluations.append(res)
+
+    passed_signals = [e for e in evaluations if e["passed"]]
+    passed_signals.sort(key=lambda x: x["score"], reverse=True)
+
+    best_signal = passed_signals[0] if passed_signals else None
+    elapsed = round(time.time() - start_ts, 2)
+
+    return {
+        "best_signal": best_signal,
+        "all_results": evaluations,
+        "btc_status": btc_status,
+        "scan_seconds": elapsed,
+    }
 
