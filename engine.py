@@ -7,14 +7,14 @@ from concurrent.futures import ThreadPoolExecutor
 # ==========================================================
 # 1. CORE CONFIGURATION (6 COINS | 30X ISOLATED | $20 MARGIN)
 # ==========================================================
-SYMBOLS = [
+SYMBOLS = (
     "SOLUSDT",
     "XRPUSDT",
     "DOGEUSDT",
     "SUIUSDT",
     "BNBUSDT",
     "ZECUSDT",
-]
+)
 
 BTC_SYMBOL = "BTCUSDT"
 DEFAULT_MARGIN = 20.0
@@ -25,100 +25,215 @@ MIN_SL_PCT = 0.0085   # 0.85% minimum floor to survive routine wick noise
 MAX_SL_PCT = 0.0165   # 1.65% hard cap (~49.5% ROE max loss, safe from liquidation)
 MIN_RR_RATIO = 1.45   # Minimum Reward-to-Risk ratio required after 1h wall trim
 
-FAPI_BASE = "https://binance.com"
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "ProSixCoinBot/1.0"})
+SESSION.headers.update({"User-Agent": "Mozilla/5.0 (ProSixCoinBot/4.0)"})
 
+BINANCE_HOSTS = (
+    "https://binance.com",
+    "https://binance.com",
+    "https://binance.com",
+    "https://binance.com",
+)
+BYBIT_BASE = "https://bybit.com"
+MEXC_BASE = "https://mexc.com"
 
 # ==========================================================
-# 2. LOW-LATENCY BINANCE FUTURES API HELPERS
+# 2. 3-EXCHANGE FUTURES DATA FETCHER (BINANCE -> BYBIT -> MEXC)
 # ==========================================================
-def _get_json(endpoint: str, params: dict, timeout: float = 4.0):
+def _to_mexc_symbol(symbol: str) -> str:
+    return symbol.replace("USDT", "_USDT")
+
+def _get_binance_json(endpoint: str, params: dict, timeout: float = 2.5):
+    for host in BINANCE_HOSTS:
+        try:
+            resp = SESSION.get(f"{host}{endpoint}", params=params, timeout=timeout)
+            if resp.status_code == 200:
+                return resp.json()
+        except Exception:
+            continue
+    return None
+
+def _get_bybit_json(endpoint: str, params: dict, timeout: float = 3.0):
     try:
-        resp = SESSION.get(f"{FAPI_BASE}{endpoint}", params=params, timeout=timeout)
+        resp = SESSION.get(f"{BYBIT_BASE}{endpoint}", params=params, timeout=timeout)
         if resp.status_code == 200:
-            return resp.json()
+            payload = resp.json()
+            if payload.get("retCode") == 0:
+                return payload.get("result", {})
     except Exception:
         pass
     return None
 
-
-def fetch_klines(symbol: str, interval: str, limit: int = 120) -> pd.DataFrame:
-    data = _get_json("/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": limit})
-    if not data or len(data) < 30:
-        return pd.DataFrame()
-
-    cols = [
-        "open_time", "open", "high", "low", "close", "volume",
-        "close_time", "quote_vol", "trades", "taker_buy_base",
-        "taker_buy_quote", "ignore"
-    ]
-    df = pd.DataFrame(data, columns=cols)
-    num_cols = ["open", "high", "low", "close", "volume", "quote_vol", "taker_buy_base"]
-    for c in num_cols:
-        df[c] = df[c].astype(float)
-    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms")
-    return df
-
-
-def fetch_oi_delta(symbol: str) -> float:
-    """Layer 3: Returns % change in Open Interest over the last 3x 5m intervals."""
-    data = _get_json("/futures/data/openInterestHist", {"symbol": symbol, "period": "5m", "limit": 4})
-    if not data or len(data) < 2:
-        return 0.0
+def _get_mexc_json(endpoint: str, params: dict = None, timeout: float = 3.5):
     try:
-        old_oi = float(data[0]["sumOpenInterest"])
-        new_oi = float(data[-1]["sumOpenInterest"])
-        if old_oi > 0:
-            return ((new_oi - old_oi) / old_oi) * 100.0
+        resp = SESSION.get(f"{MEXC_BASE}{endpoint}", params=params, timeout=timeout)
+        if resp.status_code == 200:
+            payload = resp.json()
+            if payload.get("success") is True and "data" in payload:
+                return payload.get("data")
     except Exception:
         pass
+    return None
+
+def fetch_klines(symbol: str, interval: str, limit: int = 120) -> pd.DataFrame:
+    # 1. Primary: Binance Futures Mirrors
+    data = _get_binance_json("/fapi/v1/klines", {"symbol": symbol, "interval": interval, "limit": limit})
+    if data and isinstance(data, list) and len(data) >= 30:
+        cols = (
+            "open_time", "open", "high", "low", "close", "volume",
+            "close_time", "quote_vol", "trades", "taker_buy_base",
+            "taker_buy_quote", "ignore"
+        )
+        df = pd.DataFrame(data, columns=cols)
+        for c in ("open", "high", "low", "close", "volume", "quote_vol", "taker_buy_base"):
+            df[c] = df[c].astype(float)
+        df["open_time"] = pd.to_datetime(df["open_time"], unit="ms")
+        return df
+
+    # 2. Secondary: Bybit V5 Linear Perpetuals
+    bybit_map = {"5m": "5", "15m": "15", "1h": "60"}
+    res = _get_bybit_json(
+        "/v5/market/kline",
+        {"category": "linear", "symbol": symbol, "interval": bybit_map.get(interval, "5"), "limit": limit},
+    )
+    rows = res.get("list", ()) if res else ()
+    if rows and len(rows) >= 30:
+        rows = list(reversed(rows))
+        df = pd.DataFrame(rows, columns=("open_time", "open", "high", "low", "close", "volume", "quote_vol"))
+        for c in ("open", "high", "low", "close", "volume", "quote_vol"):
+            df[c] = df[c].astype(float)
+        df["open_time"] = pd.to_datetime(df["open_time"].astype(np.int64), unit="ms")
+        bar_range = (df["high"] - df["low"]).replace(0, np.nan)
+        buy_share = ((df["close"] - df["low"]) / bar_range).clip(0.15, 0.85).fillna(0.5)
+        df["taker_buy_base"] = df["volume"] * buy_share
+        return df
+
+    # 3. Tertiary: MEXC Futures Perpetuals
+    mexc_map = {"5m": "Min5", "15m": "Min15", "1h": "Min60"}
+    sec_map = {"5m": 300, "15m": 900, "1h": 3600}
+    mexc_sym = _to_mexc_symbol(symbol)
+    now_sec = int(time.time())
+    start_sec = now_sec - (limit * sec_map.get(interval, 300))
+    m_data = _get_mexc_json(
+        f"/api/v1/contract/kline/{mexc_sym}",
+        {"interval": mexc_map.get(interval, "Min5"), "start": start_sec, "end": now_sec},
+    )
+    if m_data and isinstance(m_data, dict) and len(m_data.get("close", ())) >= 30:
+        df = pd.DataFrame({
+            "open_time": pd.to_datetime(m_data.get("time"), unit="s"),
+            "open": pd.Series(m_data.get("open"), dtype=float),
+            "high": pd.Series(m_data.get("high"), dtype=float),
+            "low": pd.Series(m_data.get("low"), dtype=float),
+            "close": pd.Series(m_data.get("close"), dtype=float),
+            "volume": pd.Series(m_data.get("vol"), dtype=float),
+            "quote_vol": pd.Series(m_data.get("amount", m_data.get("vol")), dtype=float),
+        })
+        bar_range = (df["high"] - df["low"]).replace(0, np.nan)
+        buy_share = ((df["close"] - df["low"]) / bar_range).clip(0.15, 0.85).fillna(0.5)
+        df["taker_buy_base"] = df["volume"] * buy_share
+        return df
+
+    return pd.DataFrame()
+def fetch_oi_delta(symbol: str) -> float:
+    data = _get_binance_json("/futures/data/openInterestHist", {"symbol": symbol, "period": "5m", "limit": 4})
+    if data and isinstance(data, list) and len(data) >= 2:
+        try:
+            old_oi = float(data[0].get("sumOpenInterest", 0))
+            new_oi = float(data[-1].get("sumOpenInterest", 0))
+            return ((new_oi - old_oi) / old_oi) * 100.0 if old_oi > 0 else 0.0
+        except Exception:
+            pass
+
+    res = _get_bybit_json("/v5/market/open-interest", {"category": "linear", "symbol": symbol, "intervalTime": "5min", "limit": 4})
+    rows = res.get("list", ()) if res else ()
+    if len(rows) >= 2:
+        try:
+            new_oi = float(rows[0].get("openInterest", 0))
+            old_oi = float(rows[-1].get("openInterest", 0))
+            return ((new_oi - old_oi) / old_oi) * 100.0 if old_oi > 0 else 0.0
+        except Exception:
+            pass
     return 0.0
 
-
 def fetch_funding_rate(symbol: str) -> float:
-    """Layer 4: Returns current funding rate as a percentage (e.g., 0.01 = 0.01%)."""
-    data = _get_json("/fapi/v1/premiumIndex", {"symbol": symbol})
-    if not data or "lastFundingRate" not in data:
-        return 0.0
-    try:
-        return float(data["lastFundingRate"]) * 100.0
-    except Exception:
-        return 0.0
+    data = _get_binance_json("/fapi/v1/premiumIndex", {"symbol": symbol})
+    if data and "lastFundingRate" in data:
+        try:
+            return float(data.get("lastFundingRate", 0)) * 100.0
+        except Exception:
+            pass
 
+    res = _get_bybit_json("/v5/market/tickers", {"category": "linear", "symbol": symbol})
+    rows = res.get("list", ()) if res else ()
+    if rows and "fundingRate" in rows[0]:
+        try:
+            return float(rows[0].get("fundingRate", 0)) * 100.0
+        except Exception:
+            pass
+
+    m_data = _get_mexc_json(f"/api/v1/contract/funding_rate/{_to_mexc_symbol(symbol)}")
+    if m_data and "fundingRate" in m_data:
+        try:
+            return float(m_data.get("fundingRate", 0)) * 100.0
+        except Exception:
+            pass
+    return 0.0
 
 def fetch_top_trader_ratio(symbol: str) -> float:
-    """Layer 5: Returns Top 20% Trader Long/Short Position Ratio (>1.0 = net long)."""
-    data = _get_json("/futures/data/topLongShortPositionRatio", {"symbol": symbol, "period": "5m", "limit": 1})
-    if not data or len(data) == 0:
-        return 1.0
-    try:
-        return float(data[0]["longShortRatio"])
-    except Exception:
-        return 1.0
+    data = _get_binance_json("/futures/data/topLongShortPositionRatio", {"symbol": symbol, "period": "5m", "limit": 1})
+    if data and isinstance(data, list) and len(data) > 0:
+        try:
+            return float(data[0].get("longShortRatio", 1.0))
+        except Exception:
+            pass
 
+    res = _get_bybit_json("/v5/market/account-ratio", {"category": "linear", "symbol": symbol, "period": "5min", "limit": 1})
+    rows = res.get("list", ()) if res else ()
+    if rows:
+        try:
+            buy_r = float(rows[0].get("buyRatio", 0.5))
+            sell_r = float(rows[0].get("sellRatio", 0.5))
+            return (buy_r / sell_r) if sell_r > 0 else 1.0
+        except Exception:
+            pass
+    return 1.0
+
+def _parse_book_levels(bids: list, asks: list) -> dict:
+    top_bid = bids[0]
+    top_ask = asks[0]
+    best_bid = float(top_bid[0])
+    best_ask = float(top_ask[0])
+    mid = (best_bid + best_ask) / 2.0
+    spread_pct = ((best_ask - best_bid) / mid) * 100.0 if mid > 0 else 999.0
+    bid_vol = sum(float(lvl[1]) * float(lvl[0]) for lvl in bids)
+    ask_vol = sum(float(lvl[1]) * float(lvl[0]) for lvl in asks)
+    return {"spread_pct": spread_pct, "bid_ask_ratio": (bid_vol / ask_vol) if ask_vol > 0 else 1.0}
 
 def fetch_orderbook_metrics(symbol: str) -> dict:
-    """Layer 6: Checks top-10 bid/ask spread % and order book imbalance ratio."""
-    data = _get_json("/fapi/v1/depth", {"symbol": symbol, "limit": 10})
-    if not data or "bids" not in data or "asks" not in data:
-        return {"spread_pct": 999.0, "bid_ask_ratio": 1.0}
-    try:
-        best_bid = float(data["bids"][0][0])
-        best_ask = float(data["asks"][0][0])
-        mid = (best_bid + best_ask) / 2.0
-        spread_pct = ((best_ask - best_bid) / mid) * 100.0 if mid > 0 else 999.0
+    data = _get_binance_json("/fapi/v1/depth", {"symbol": symbol, "limit": 10})
+    if data and data.get("bids") and data.get("asks"):
+        try:
+            return _parse_book_levels(data.get("bids"), data.get("asks"))
+        except Exception:
+            pass
 
-        bid_vol = sum(float(b[1]) * float(b[0]) for b in data["bids"])
-        ask_vol = sum(float(a[1]) * float(a[0]) for a in data["asks"])
-        bid_ask_ratio = (bid_vol / ask_vol) if ask_vol > 0 else 1.0
-        return {"spread_pct": spread_pct, "bid_ask_ratio": bid_ask_ratio}
-    except Exception:
-        return {"spread_pct": 999.0, "bid_ask_ratio": 1.0}
+    res = _get_bybit_json("/v5/market/orderbook", {"category": "linear", "symbol": symbol, "limit": 10})
+    if res and res.get("b") and res.get("a"):
+        try:
+            return _parse_book_levels(res.get("b"), res.get("a"))
+        except Exception:
+            pass
 
+    m_data = _get_mexc_json(f"/api/v1/contract/depth/{_to_mexc_symbol(symbol)}", {"limit": 10})
+    if m_data and m_data.get("bids") and m_data.get("asks"):
+        try:
+            return _parse_book_levels(m_data.get("bids"), m_data.get("asks"))
+        except Exception:
+            pass
+
+    return {"spread_pct": 999.0, "bid_ask_ratio": 1.0}
 
 def fetch_coin_bundle(symbol: str) -> dict:
-    """Fetches all 6 coin-specific data layers concurrently."""
     with ThreadPoolExecutor(max_workers=7) as pool:
         f_5m = pool.submit(fetch_klines, symbol, "5m", 120)
         f_15m = pool.submit(fetch_klines, symbol, "15m", 100)
@@ -165,11 +280,11 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     # ATR (14)
     prev_close = close.shift(1)
     tr = pd.concat(
-        [
+        (
             high - low,
             (high - prev_close).abs(),
             (low - prev_close).abs(),
-        ],
+        ),
         axis=1,
     ).max(axis=1)
     df["atr"] = tr.ewm(alpha=1 / 14, adjust=False).mean()
@@ -205,7 +320,6 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     return df
 
-
 # ==========================================================
 # 4. LAYER 7: BTC MASTER REGIME CIRCUIT BREAKER
 # ==========================================================
@@ -225,7 +339,6 @@ def check_btc_regime() -> dict:
     btc_adx = float(last_15m["adx"])
     candle_move_pct = abs(float(last_5m["close"]) - float(last_5m["open"])) / float(last_5m["open"])
 
-    # Block if BTC is dead flat chop
     if btc_adx < 19.0 and float(last_5m["adx"]) < 20.0:
         return {
             "safe": False,
@@ -234,7 +347,6 @@ def check_btc_regime() -> dict:
             "btc_adx": btc_adx,
         }
 
-    # Block during sudden news/liquidation shock candles (>1.35% single 5m bar)
     if candle_move_pct > 0.0135:
         return {
             "safe": False,
@@ -261,7 +373,6 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     if df_5m.empty or df_15m.empty or df_1h.empty:
         return {"symbol": symbol, "passed": False, "reason": "Incomplete kline data", "score": 0.0}
 
-    # Use last closed 5m candle (-2) for signal confirmation + live price (-1) for entry
     c5 = df_5m.iloc[-2]
     live_price = float(df_5m.iloc[-1]["close"])
     c15 = df_15m.iloc[-2]
@@ -273,12 +384,10 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     spread_pct = bundle["orderbook"]["spread_pct"]
     book_ratio = bundle["orderbook"]["bid_ask_ratio"]
 
-    # Layer 6: Spread guard (strictly tighter on large caps, max 0.08% on ZEC)
     max_spread = 0.08 if symbol == "ZECUSDT" else 0.05
     if spread_pct > max_spread:
         return {"symbol": symbol, "passed": False, "reason": f"Wide spread ({spread_pct:.3f}%)", "score": 0.0}
 
-    # Layer 1: Multi-Timeframe Alignment (5m + 15m + 1h)
     bull_5m = c5["ema_9"] > c5["ema_21"] and live_price > c5["vwap"]
     bear_5m = c5["ema_9"] < c5["ema_21"] and live_price < c5["vwap"]
 
@@ -296,7 +405,6 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     else:
         return {"symbol": symbol, "passed": False, "reason": "MTF trend misaligned", "score": 0.0}
 
-    # Trend strength & RSI anti-chasing guard
     adx_5m = float(c5["adx"])
     adx_15m = float(c15["adx"])
     rsi_5m = float(c5["rsi"])
@@ -312,16 +420,12 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     if direction == "LONG":
         if rsi_5m > 71.0:
             return {"symbol": symbol, "passed": False, "reason": f"Overbought RSI ({rsi_5m:.1f})", "score": 0.0}
-        # Layer 2: Taker Order Flow confirmation
         if taker_buy_ratio < 0.53:
             return {"symbol": symbol, "passed": False, "reason": f"Weak taker buying ({taker_buy_ratio*100:.1f}%)", "score": 0.0}
-        # Layer 3: Open Interest must not be dumping (avoids short-squeeze traps)
         if oi_delta < -0.15:
             return {"symbol": symbol, "passed": False, "reason": f"OI dropping ({oi_delta:.2f}%)", "score": 0.0}
-        # Layer 4: Crowding / Funding guard
         if funding > 0.04:
             return {"symbol": symbol, "passed": False, "reason": f"Overheated funding ({funding:.3f}%)", "score": 0.0}
-        # Layer 5: Top Trader positioning guard
         if top_ls < 0.85:
             return {"symbol": symbol, "passed": False, "reason": f"Top traders heavily short ({top_ls:.2f})", "score": 0.0}
     else:
@@ -336,13 +440,9 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
         if top_ls > 1.25:
             return {"symbol": symbol, "passed": False, "reason": f"Top traders heavily long ({top_ls:.2f})", "score": 0.0}
 
-    # ==========================================================
-    # 6. DYNAMIC SL & TP BASED ON EXPECTED SIGNAL MOVE (30X)
-    # ==========================================================
     atr_5m = float(c5["atr"])
     atr_15m = float(c15["atr"])
 
-    # Expected move multiplier scales with ADX, RVOL, and OI expansion
     momentum_factor = 1.0
     if adx_5m >= 32.0:
         momentum_factor += 0.25
@@ -357,7 +457,6 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     if oi_delta >= 0.35:
         momentum_factor += 0.15
 
-    # Structure + ATR Stop Loss
     recent_15m_low = float(df_15m["low"].iloc[-6:-1].min())
     recent_15m_high = float(df_15m["high"].iloc[-6:-1].max())
 
@@ -370,37 +469,27 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
         atr_sl_dist = 1.15 * atr_15m
         raw_sl_pct = max(struct_sl_dist, atr_sl_dist) / live_price
 
-    # Clamp SL to 30x Isolated safety bounds (0.85% floor, 1.65% hard cap)
     if raw_sl_pct > MAX_SL_PCT:
         return {"symbol": symbol, "passed": False, "reason": f"SL too wide for 30x ({raw_sl_pct*100:.2f}%)", "score": 0.0}
 
     sl_pct = max(raw_sl_pct, MIN_SL_PCT)
 
-    # Dynamic TP scales with expected move strength (1.55x to 2.25x SL distance)
     base_rr = 1.55 * momentum_factor
-    raw_tp_pct = min(sl_pct * base_rr, 0.034)  # Cap single target at 3.4%
+    raw_tp_pct = min(sl_pct * base_rr, 0.034)
 
-    # Room-to-Target check against 1H structure (24-bar high/low)
     if direction == "LONG":
         major_res = float(df_1h["high"].iloc[-24:-1].max())
         room_pct = (major_res - live_price) / live_price
-        if room_pct > 0.005:
-            tp_pct = min(raw_tp_pct, room_pct * 0.90)
-        else:
-            tp_pct = raw_tp_pct
+        tp_pct = min(raw_tp_pct, room_pct * 0.90) if room_pct > 0.005 else raw_tp_pct
     else:
         major_sup = float(df_1h["low"].iloc[-24:-1].min())
         room_pct = (live_price - major_sup) / live_price
-        if room_pct > 0.005:
-            tp_pct = min(raw_tp_pct, room_pct * 0.90)
-        else:
-            tp_pct = raw_tp_pct
+        tp_pct = min(raw_tp_pct, room_pct * 0.90) if room_pct > 0.005 else raw_tp_pct
 
     rr_ratio = tp_pct / sl_pct
     if rr_ratio < MIN_RR_RATIO:
         return {"symbol": symbol, "passed": False, "reason": f"Blocked by 1H wall (R:R {rr_ratio:.2f})", "score": 0.0}
 
-    # Exact Price Levels & Estimated Time to TP
     if direction == "LONG":
         sl_price = live_price * (1.0 - sl_pct)
         tp_price = live_price * (1.0 + tp_pct)
@@ -408,13 +497,11 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
         sl_price = live_price * (1.0 + sl_pct)
         tp_price = live_price * (1.0 - tp_pct)
 
-    # Estimate duration using 5m ATR speed
     atr_5m_pct = max(atr_5m / live_price, 0.001)
     est_bars = max(int(round((tp_pct / atr_5m_pct) * 1.4)), 2)
     est_minutes = min(est_bars * 5, 180)
 
-    # Composite Quality Score (0 - 100) to pick the #1 Best Signal
-    flow_edge = abs(taker_buy_ratio - 0.50) * 200.0  # 0 to 100 scale
+    flow_edge = abs(taker_buy_ratio - 0.50) * 200.0
     book_bonus = 5.0 if (direction == "LONG" and book_ratio > 1.1) or (direction == "SHORT" and book_ratio < 0.9) else 0.0
     score = (
         min(adx_5m, 45.0) * 0.85
@@ -452,21 +539,18 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
         "reason": f"PASSED ({move_tier})",
     }
 
-
 # ==========================================================
-# 7. MASTER 6-COIN SCANNER (FIRES ONLY #1 BEST SIGNAL)
+# 6. MASTER 6-COIN SCANNER (FIRES ONLY #1 BEST SIGNAL)
 # ==========================================================
 def run_six_coin_scan(margin: float = DEFAULT_MARGIN, leverage: int = DEFAULT_LEVERAGE) -> dict:
     start_ts = time.time()
 
-    # Step 1: Check BTC Master Regime first
     btc_status = check_btc_regime()
 
-    # Step 2: Fetch all 6 coins in parallel (~0.4s total)
     with ThreadPoolExecutor(max_workers=6) as pool:
         bundles = list(pool.map(fetch_coin_bundle, SYMBOLS))
 
-    evaluations = []
+    evaluations = list()
     for b in bundles:
         res = evaluate_coin(b, margin=margin, leverage=leverage)
         if not btc_status["safe"] and res["passed"]:
@@ -486,4 +570,3 @@ def run_six_coin_scan(margin: float = DEFAULT_MARGIN, leverage: int = DEFAULT_LE
         "btc_status": btc_status,
         "scan_seconds": elapsed,
     }
-
