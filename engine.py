@@ -487,8 +487,9 @@ def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.Da
     cands.sort(key=lambda x: x["base_score"], reverse=True)
     return cands[0]
 # ==============================================================================
+# ==============================================================================
 # ENGINE.PY — PART 4 OF 4
-# DATA-DRIVEN ~1-HOUR SL/TP ENGINE, VOLUME-GATED PATTERN BOOST & SCANNER
+# DATA-DRIVEN ~1-HOUR SL/TP ENGINE, 0.95X-GATED PATTERN BOOST & SCANNER
 # ==============================================================================
 
 def calculate_swing_levels(
@@ -634,11 +635,11 @@ def scan_single_coin(
         base_row["note"] = f"Blocked: {range_note}"
         return base_row
 
-    # Pattern boost only counts when volume confirms (RVOL >= 1.05x) and is capped at +10
+    # Pattern boost counts when volume confirms (RVOL >= 0.95x) and is capped at +10
     pat_1h = detect_swing_patterns(df_1h, "1H")
     pat_4h = detect_swing_patterns(df_4h, "4H")
     raw_pat_boost = (pat_1h["long_boost"] + pat_4h["long_boost"]) if side == "LONG" else (pat_1h["short_boost"] + pat_4h["short_boost"])
-    pat_boost = min(raw_pat_boost, 10) if rvol_1h >= 1.05 else 0
+    pat_boost = min(raw_pat_boost, 10) if rvol_1h >= 0.95 else 0
     pat_tags = (pat_4h["long_tags"] + pat_1h["long_tags"]) if side == "LONG" else (pat_4h["short_tags"] + pat_1h["short_tags"])
 
     deriv = fetch_funding_and_oi(symbol)
