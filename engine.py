@@ -22,11 +22,11 @@ DEFAULT_LEVERAGE = 30
 
 # 30x Isolated Safety Bounds (~3.33% liquidation distance)
 MIN_SL_PCT = 0.0085   # 0.85% minimum floor to survive routine wick noise
-MAX_SL_PCT = 0.0165   # 1.65% hard cap (~49.5% ROE max loss, safe from liquidation)
-MIN_RR_RATIO = 1.45   # Minimum Reward-to-Risk ratio required after 1h wall trim
+MAX_SL_PCT = 0.0160   # 1.60% hard cap (~48% ROE max loss, safe from liquidation)
+MIN_RR_RATIO = 1.50   # Minimum Reward-to-Risk ratio required after all resistance checks
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Mozilla/5.0 (ProSixCoinBot/4.2)"})
+SESSION.headers.update({"User-Agent": "Mozilla/5.0 (ProSixCoinBot/5.0)"})
 
 BINANCE_HOSTS = (
     "https://" + "fapi" + ".binance.com",
@@ -92,7 +92,7 @@ def fetch_klines(symbol: str, interval: str, limit: int = 120) -> pd.DataFrame:
             return df
 
         # 2. Secondary: Bybit V5 Linear Perpetuals
-        bybit_map = {"5m": "5", "15m": "15", "1h": "60"}
+        bybit_map = {"5m": "5", "15m": "15", "1h": "60", "4h": "240"}
         res = _get_bybit_json(
             "/v5/market/kline",
             {"category": "linear", "symbol": symbol, "interval": bybit_map.get(interval, "5"), "limit": limit},
@@ -110,8 +110,8 @@ def fetch_klines(symbol: str, interval: str, limit: int = 120) -> pd.DataFrame:
             return df
 
         # 3. Tertiary: MEXC Futures Perpetuals
-        mexc_map = {"5m": "Min5", "15m": "Min15", "1h": "Min60"}
-        sec_map = {"5m": 300, "15m": 900, "1h": 3600}
+        mexc_map = {"5m": "Min5", "15m": "Min15", "1h": "Min60", "4h": "Hour4"}
+        sec_map = {"5m": 300, "15m": 900, "1h": 3600, "4h": 14400}
         mexc_sym = _to_mexc_symbol(symbol)
         now_sec = int(time.time())
         start_sec = now_sec - (limit * sec_map.get(interval, 300))
@@ -239,8 +239,9 @@ def fetch_orderbook_metrics(symbol: str) -> dict:
 def fetch_coin_bundle(symbol: str) -> dict:
     with ThreadPoolExecutor(max_workers=4) as pool:
         f_5m = pool.submit(fetch_klines, symbol, "5m", 120)
-        f_15m = pool.submit(fetch_klines, symbol, "15m", 100)
-        f_1h = pool.submit(fetch_klines, symbol, "1h", 80)
+        f_15m = pool.submit(fetch_klines, symbol, "15m", 120)
+        f_1h = pool.submit(fetch_klines, symbol, "1h", 120)
+        f_4h = pool.submit(fetch_klines, symbol, "4h", 60)
         f_oi = pool.submit(fetch_oi_delta, symbol)
         f_fund = pool.submit(fetch_funding_rate, symbol)
         f_top = pool.submit(fetch_top_trader_ratio, symbol)
@@ -251,12 +252,12 @@ def fetch_coin_bundle(symbol: str) -> dict:
             "df_5m": f_5m.result(),
             "df_15m": f_15m.result(),
             "df_1h": f_1h.result(),
+            "df_4h": f_4h.result(),
             "oi_delta_pct": f_oi.result(),
             "funding_pct": f_fund.result(),
             "top_ls_ratio": f_top.result(),
             "orderbook": f_book.result(),
         }
-
 # ==========================================================
 # 3. TECHNICAL INDICATORS & BTC MASTER REGIME GUARD
 # ==========================================================
@@ -272,6 +273,7 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["ema_9"] = close.ewm(span=9, adjust=False).mean()
     df["ema_21"] = close.ewm(span=21, adjust=False).mean()
     df["ema_50"] = close.ewm(span=50, adjust=False).mean()
+    df["ema_99"] = close.ewm(span=99, adjust=False).mean()
 
     delta = close.diff()
     gain = delta.clip(lower=0).ewm(alpha=1 / 14, adjust=False).mean()
@@ -297,15 +299,10 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     minus_di = 100.0 * pd.Series(minus_dm, index=df.index).ewm(alpha=1 / 14, adjust=False).mean() / atr_safe
     dx = (100.0 * (plus_di - minus_di).abs() / (plus_di + minus_di).replace(0, np.nan)).fillna(0.0)
     df["adx"] = dx.ewm(alpha=1 / 14, adjust=False).mean()
-    df["plus_di"] = plus_di.fillna(0.0)
-    df["minus_di"] = minus_di.fillna(0.0)
 
     vol_ma = df["volume"].rolling(20).mean().replace(0, np.nan)
     df["rvol"] = (df["volume"] / vol_ma).fillna(1.0)
-
-    taker_sell = (df["volume"] - df["taker_buy_base"]).clip(lower=0)
     df["taker_buy_ratio"] = (df["taker_buy_base"] / df["volume"].replace(0, np.nan)).fillna(0.5)
-    df["net_delta_vol"] = df["taker_buy_base"] - taker_sell
 
     typical_price = (high + low + close) / 3.0
     pv = (typical_price * df["volume"]).rolling(48, min_periods=10).sum()
@@ -352,22 +349,25 @@ def check_btc_regime() -> dict:
         "btc_price": btc_price,
         "btc_adx": btc_adx,
     }
+
 # ==========================================================
-# 4. DYNAMIC 30X ISOLATED SL/TP & 7-LAYER EVALUATOR
+# 4. HIGH-PROBABILITY PULLBACK & CLEAR-ROOM EVALUATOR
 # ==========================================================
 def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = DEFAULT_LEVERAGE) -> dict:
     symbol = bundle["symbol"]
     df_5m = add_indicators(bundle["df_5m"])
     df_15m = add_indicators(bundle["df_15m"])
     df_1h = add_indicators(bundle["df_1h"])
+    df_4h = add_indicators(bundle["df_4h"])
 
-    if df_5m.empty or df_15m.empty or df_1h.empty:
+    if df_5m.empty or df_15m.empty or df_1h.empty or df_4h.empty:
         return {"symbol": symbol, "passed": False, "reason": "Incomplete kline data", "score": 0.0}
 
     c5 = df_5m.iloc[-2]
     live_price = float(df_5m.iloc[-1]["close"])
     c15 = df_15m.iloc[-2]
     c1h = df_1h.iloc[-2]
+    c4h = df_4h.iloc[-2]
 
     oi_delta = bundle["oi_delta_pct"]
     funding = bundle["funding_pct"]
@@ -385,46 +385,64 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     bull_15m = c15["ema_9"] > c15["ema_21"] and c15["close"] > c15["ema_50"]
     bear_15m = c15["ema_9"] < c15["ema_21"] and c15["close"] < c15["ema_50"]
 
-    bull_1h = c1h["close"] > c1h["ema_21"]
-    bear_1h = c1h["close"] < c1h["ema_21"]
+    bull_1h = c1h["close"] > c1h["ema_21"] and c1h["close"] > c1h["ema_50"]
+    bear_1h = c1h["close"] < c1h["ema_21"] and c1h["close"] < c1h["ema_50"]
+
+    bull_4h = c4h["close"] > c4h["ema_21"]
+    bear_4h = c4h["close"] < c4h["ema_21"]
 
     direction = None
-    if bull_5m and bull_15m and bull_1h:
+    if bull_5m and bull_15m and bull_1h and bull_4h:
         direction = "LONG"
-    elif bear_5m and bear_15m and bear_1h:
+    elif bear_5m and bear_15m and bear_1h and bear_4h:
         direction = "SHORT"
     else:
-        return {"symbol": symbol, "passed": False, "reason": "MTF trend misaligned", "score": 0.0}
+        return {"symbol": symbol, "passed": False, "reason": "4-TF trend misaligned (5m/15m/1h/4h)", "score": 0.0}
 
+    high_24h = float(df_1h["high"].iloc[-24:].max())
+    low_24h = float(df_1h["low"].iloc[-24:].min())
+    range_24h = high_24h - low_24h
+    if range_24h > 0:
+        pos_in_24h = (live_price - low_24h) / range_24h
+        if direction == "LONG" and pos_in_24h > 0.80:
+            return {"symbol": symbol, "passed": False, "reason": f"Chasing 24h top ({pos_in_24h*100:.0f}%)", "score": 0.0}
+        if direction == "SHORT" and pos_in_24h < 0.20:
+            return {"symbol": symbol, "passed": False, "reason": f"Chasing 24h bottom ({pos_in_24h*100:.0f}%)", "score": 0.0}
+
+    ema21_dist_pct = (live_price - float(c5["ema_21"])) / float(c5["ema_21"])
+    if direction == "LONG" and ema21_dist_pct > 0.0060:
+        return {"symbol": symbol, "passed": False, "reason": f"Overextended spike (+{ema21_dist_pct*100:.2f}%)", "score": 0.0}
+    if direction == "SHORT" and ema21_dist_pct < -0.0060:
+        return {"symbol": symbol, "passed": False, "reason": f"Overextended drop ({ema21_dist_pct*100:.2f}%)", "score": 0.0}
     adx_5m = float(c5["adx"])
     adx_15m = float(c15["adx"])
     rsi_5m = float(c5["rsi"])
     rvol = float(c5["rvol"])
     taker_buy_ratio = float(c5["taker_buy_ratio"])
 
-    if adx_5m < 22.0 or adx_15m < 20.0:
+    if adx_5m < 23.0 or adx_15m < 21.0:
         return {"symbol": symbol, "passed": False, "reason": f"Weak trend ADX ({adx_5m:.1f}/{adx_15m:.1f})", "score": 0.0}
 
-    if rvol < 1.15:
+    if rvol < 1.20:
         return {"symbol": symbol, "passed": False, "reason": f"Low RVOL ({rvol:.2f}x)", "score": 0.0}
 
     if direction == "LONG":
-        if rsi_5m > 71.0:
+        if rsi_5m > 68.0:
             return {"symbol": symbol, "passed": False, "reason": f"Overbought RSI ({rsi_5m:.1f})", "score": 0.0}
-        if taker_buy_ratio < 0.53:
+        if taker_buy_ratio < 0.54:
             return {"symbol": symbol, "passed": False, "reason": f"Weak taker buying ({taker_buy_ratio*100:.1f}%)", "score": 0.0}
-        if oi_delta < -0.15:
+        if oi_delta < -0.10:
             return {"symbol": symbol, "passed": False, "reason": f"OI dropping ({oi_delta:.2f}%)", "score": 0.0}
         if funding > 0.04:
             return {"symbol": symbol, "passed": False, "reason": f"Overheated funding ({funding:.3f}%)", "score": 0.0}
         if top_ls < 0.85:
             return {"symbol": symbol, "passed": False, "reason": f"Top traders heavily short ({top_ls:.2f})", "score": 0.0}
     else:
-        if rsi_5m < 29.0:
+        if rsi_5m < 32.0:
             return {"symbol": symbol, "passed": False, "reason": f"Oversold RSI ({rsi_5m:.1f})", "score": 0.0}
-        if taker_buy_ratio > 0.47:
+        if taker_buy_ratio > 0.46:
             return {"symbol": symbol, "passed": False, "reason": f"Weak taker selling ({(1-taker_buy_ratio)*100:.1f}%)", "score": 0.0}
-        if oi_delta < -0.15:
+        if oi_delta < -0.10:
             return {"symbol": symbol, "passed": False, "reason": f"OI dropping ({oi_delta:.2f}%)", "score": 0.0}
         if funding < -0.04:
             return {"symbol": symbol, "passed": False, "reason": f"Extreme negative funding ({funding:.3f}%)", "score": 0.0}
@@ -436,17 +454,17 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
 
     momentum_factor = 1.0
     if adx_5m >= 32.0:
-        momentum_factor += 0.25
+        momentum_factor += 0.22
     elif adx_5m >= 26.0:
-        momentum_factor += 0.12
+        momentum_factor += 0.10
 
     if rvol >= 1.80:
-        momentum_factor += 0.25
-    elif rvol >= 1.40:
-        momentum_factor += 0.12
+        momentum_factor += 0.22
+    elif rvol >= 1.45:
+        momentum_factor += 0.10
 
     if oi_delta >= 0.35:
-        momentum_factor += 0.15
+        momentum_factor += 0.14
 
     recent_15m_low = float(df_15m["low"].iloc[-6:-1].min())
     recent_15m_high = float(df_15m["high"].iloc[-6:-1].max())
@@ -464,22 +482,36 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
         return {"symbol": symbol, "passed": False, "reason": f"SL too wide for 30x ({raw_sl_pct*100:.2f}%)", "score": 0.0}
 
     sl_pct = max(raw_sl_pct, MIN_SL_PCT)
-
     base_rr = 1.55 * momentum_factor
-    raw_tp_pct = min(sl_pct * base_rr, 0.034)
+    raw_tp_pct = min(sl_pct * base_rr, 0.032)
+
+    ma99_15m = float(c15["ema_99"])
+    ma99_1h = float(c1h["ema_99"])
 
     if direction == "LONG":
         major_res = float(df_1h["high"].iloc[-24:-1].max())
-        room_pct = (major_res - live_price) / live_price
-        tp_pct = min(raw_tp_pct, room_pct * 0.90) if room_pct > 0.005 else raw_tp_pct
+        ceilings = [major_res]
+        if ma99_15m > live_price:
+            ceilings.append(ma99_15m)
+        if ma99_1h > live_price:
+            ceilings.append(ma99_1h)
+        nearest_ceiling = min(ceilings)
+        room_pct = (nearest_ceiling - live_price) / live_price
+        tp_pct = min(raw_tp_pct, room_pct * 0.88)
     else:
         major_sup = float(df_1h["low"].iloc[-24:-1].min())
-        room_pct = (live_price - major_sup) / live_price
-        tp_pct = min(raw_tp_pct, room_pct * 0.90) if room_pct > 0.005 else raw_tp_pct
+        floors = [major_sup]
+        if ma99_15m < live_price:
+            floors.append(ma99_15m)
+        if ma99_1h < live_price:
+            floors.append(ma99_1h)
+        nearest_floor = max(floors)
+        room_pct = (live_price - nearest_floor) / live_price
+        tp_pct = min(raw_tp_pct, room_pct * 0.88)
 
     rr_ratio = tp_pct / sl_pct
     if rr_ratio < MIN_RR_RATIO:
-        return {"symbol": symbol, "passed": False, "reason": f"Blocked by 1H wall (R:R {rr_ratio:.2f})", "score": 0.0}
+        return {"symbol": symbol, "passed": False, "reason": f"Blocked by MA99/1H wall (R:R {rr_ratio:.2f})", "score": 0.0}
 
     if direction == "LONG":
         sl_price = live_price * (1.0 - sl_pct)
@@ -502,7 +534,7 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
         + book_bonus
     )
 
-    move_tier = "HIGH EXPANSION" if momentum_factor >= 1.35 else ("STRONG MOVE" if momentum_factor >= 1.18 else "STANDARD SCALP")
+    move_tier = "HIGH EXPANSION" if momentum_factor >= 1.32 else ("STRONG MOVE" if momentum_factor >= 1.16 else "STANDARD SCALP")
 
     return {
         "symbol": symbol,
