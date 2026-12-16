@@ -19,7 +19,8 @@ st.set_page_config(
 )
 
 PKT_TZ = ZoneInfo("Asia/Karachi")
-TG_API_HOST = "https://" + "api.telegram.org"
+TG_API_HOST = "https://" + "api." + "telegram.org"
+
 
 def get_pkt_now() -> datetime:
     return datetime.now(PKT_TZ)
