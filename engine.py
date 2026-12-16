@@ -8,9 +8,10 @@ import numpy as np
 import pandas as pd
 import requests
 
-BINANCE_FAPI_BASE = "https://" + "https://binance.com"
-BINANCE_VISION_BASE = "https://" + "data-api.binance.vision"
-BYBIT_V5_BASE = "https://" + "https://bybit.com"
+BINANCE_FAPI_BASE = "https://" + "fapi." + "binance.com"
+BINANCE_VISION_BASE = "https://" + "data-api." + "binance.vision"
+BYBIT_V5_BASE = "https://" + "api." + "bybit.com"
+
 
 # 12 High-Liquidity, High-Beta Coins (LINKUSDT included)
 DEFAULT_SWING_COINS = [
