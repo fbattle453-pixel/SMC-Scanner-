@@ -1,10 +1,10 @@
 # ==============================================================================
 # APP.PY — PART 1 OF 2
-# 1H-4H SWING SCANNER DASHBOARD (20X ISOLATED | 1.8% - 4.5% TARGETS)
+# 1H-4H SWING SCANNER DASHBOARD (20X ISOLATED | LIVE STATUS & COUNTDOWN)
 # ==============================================================================
 
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
 import pandas as pd
@@ -20,7 +20,6 @@ st.set_page_config(
 
 PKT_TZ = ZoneInfo("Asia/Karachi")
 TG_API_HOST = "https://" + "api." + "telegram.org"
-
 
 def get_pkt_now() -> datetime:
     return datetime.now(PKT_TZ)
@@ -64,6 +63,8 @@ if "last_btc_regime" not in st.session_state:
     st.session_state.last_btc_regime = {"summary": "Not scanned yet", "bias": "NEUTRAL"}
 if "last_scan_time" not in st.session_state:
     st.session_state.last_scan_time = "Never"
+if "next_scan_dt" not in st.session_state:
+    st.session_state.next_scan_dt = None
 
 # ==============================================================================
 # SIDEBAR CONFIGURATION
@@ -128,7 +129,7 @@ with st.sidebar:
         st.info("Alert memory cleared.")
 # ==============================================================================
 # APP.PY — PART 2 OF 2
-# DASHBOARD HEADER, ACTIVE SIGNAL CARDS, TELEGRAM ALERTS & 12-COIN MATRIX
+# LIVE SCANNER STATUS & COUNTDOWN, ACTIVE SIGNAL CARDS & 12-COIN MATRIX
 # ==============================================================================
 
 def fmt_price(val: float) -> str:
@@ -140,25 +141,31 @@ def fmt_price(val: float) -> str:
         return f"{val:.5f}"
     return f"{val:.7f}"
 
-def trigger_scan():
+def trigger_scan(status_box=None):
     if not selected_coins:
         st.warning("Select at least one coin in the sidebar.")
         return
-    with st.spinner("Scanning 1H, 4H & 1D timeframes across selected coins..."):
-        df_res, btc_info = run_swing_scanner(
-            coins=selected_coins,
-            leverage=leverage,
-            margin_usd=margin_usd,
-            min_score=min_score,
-        )
+
+    if status_box is not None:
+        status_box.warning("🔄 **SCANNING NOW...** Fetching live 1H, 4H & 1D candles across 12 coins...")
+
+    df_res, btc_info = run_swing_scanner(
+        coins=selected_coins,
+        leverage=leverage,
+        margin_usd=margin_usd,
+        min_score=min_score,
+    )
+
+    now_pkt = get_pkt_now()
     st.session_state.last_scan_df = df_res
     st.session_state.last_btc_regime = btc_info
-    st.session_state.last_scan_time = get_pkt_now().strftime("%Y-%m-%d %I:%M:%S %p PKT")
+    st.session_state.last_scan_time = now_pkt.strftime("%I:%M:%S %p PKT")
+    st.session_state.next_scan_dt = now_pkt + timedelta(minutes=5)
 
     if not df_res.empty:
         active_df = df_res[df_res["status"] == "ACTIVE SIGNAL"]
         new_alert_fired = False
-        hour_bucket = get_pkt_now().strftime("%Y%m%d_%H")
+        hour_bucket = now_pkt.strftime("%Y%m%d_%H")
 
         for _, row in active_df.iterrows():
             dedup_key = f"{row['symbol']}_{row['side']}_{row['setup']}_{hour_bucket}"
@@ -180,7 +187,7 @@ def trigger_scan():
                         f"<b>R:R:</b> {row['rr']}x | <b>Est. Hold:</b> {row['est_time']}\n"
                         f"━━━━━━━━━━━━━━━\n"
                         f"<i>{row['note']}</i>\n"
-                        f"🕒 {get_pkt_now().strftime('%I:%M %p PKT')}"
+                        f"🕒 {now_pkt.strftime('%I:%M %p PKT')}"
                     )
                     send_telegram_message(tg_msg)
 
@@ -197,19 +204,19 @@ st.caption(
     f"Target: **1.8% – 4.5%** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
 )
 
-col_btn, col_btc, col_time = st.columns([1.2, 2.2, 1.6])
+col_btn, col_btc, col_status = st.columns([1.0, 1.8, 2.2])
 with col_btn:
-    if st.button("🔍 Scan Now", type="primary", width="stretch"):
-        trigger_scan()
+    scan_clicked = st.button("🔍 Scan Now", type="primary", width="stretch")
 
-if st.session_state.last_scan_df.empty and selected_coins:
-    trigger_scan()
+with col_status:
+    status_placeholder = st.empty()
+
+if scan_clicked or (st.session_state.last_scan_df.empty and selected_coins):
+    trigger_scan(status_placeholder)
 
 btc_reg = st.session_state.last_btc_regime
 with col_btc:
     st.info(f"**Macro Guard:** {btc_reg.get('summary', 'Ready')}")
-with col_time:
-    st.write(f"**Last Scan:** {st.session_state.last_scan_time}")
 
 df_display = st.session_state.last_scan_df
 
@@ -264,6 +271,22 @@ if not df_display.empty:
     ]
     st.dataframe(table_df[show_cols], width="stretch", hide_index=True)
 
+# Live countdown timer during the 5-minute rest window
 if auto_refresh:
-    time.sleep(300)
-    st.rerun()
+    if st.session_state.next_scan_dt is None:
+        st.session_state.next_scan_dt = get_pkt_now() + timedelta(minutes=5)
+
+    while True:
+        now_loop = get_pkt_now()
+        remaining = int((st.session_state.next_scan_dt - now_loop).total_seconds())
+        if remaining <= 0:
+            status_placeholder.warning("🔄 **SCANNING NOW...** Starting scheduled 5-minute scan...")
+            st.rerun()
+        mins, secs = divmod(remaining, 60)
+        next_str = st.session_state.next_scan_dt.strftime("%I:%M:%S %p PKT")
+        status_placeholder.success(
+            f"⏳ **5-MIN REST:** `{mins}m {secs:02d}s` left | Last: `{st.session_state.last_scan_time}` → Next: **{next_str}**"
+        )
+        time.sleep(1)
+else:
+    status_placeholder.error(f"⏸️ **AUTO-SCAN PAUSED** | Last Scan: `{st.session_state.last_scan_time}`")
