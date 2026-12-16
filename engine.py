@@ -1,7 +1,6 @@
 # ==============================================================================
 # ENGINE.PY — PART 1 OF 4
-# 1H-4H SWING SCANNER ENGINE (20X ISOLATED | 1.8% - 4.5% TARGETS)
-# Multi-Source Fetcher (Binance + Binance Vision + Bybit V5) & Core Indicators
+# DATA-DRIVEN ~1-HOUR INTRADAY SWING ENGINE (20X ISOLATED | DYNAMIC SL & TP)
 # ==============================================================================
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -13,7 +12,7 @@ BINANCE_FAPI_BASE = "https://" + "https://binance.com"
 BINANCE_VISION_BASE = "https://" + "data-api.binance.vision"
 BYBIT_V5_BASE = "https://" + "https://bybit.com"
 
-# 12 High-Liquidity, High-Beta Swing Coins
+# 12 High-Liquidity, High-Beta Coins (LINKUSDT included)
 DEFAULT_SWING_COINS = [
     "SOLUSDT",
     "XRPUSDT",
@@ -29,16 +28,13 @@ DEFAULT_SWING_COINS = [
     "APTUSDT",
 ]
 
-# 20x Isolated Leverage Safety & Swing Target Guardrails
-MIN_SL_PCT = 1.15       # Wide enough to survive normal 1H swing wicks
-MAX_SL_PCT = 2.20       # Hard cap (~44% ROE at 20x) to keep >2.3% liquidation buffer
-MIN_TP_PCT = 1.80       # Minimum 1.8% price target (+36% ROE at 20x)
-MAX_TP_PCT = 4.50       # Realistic 1H-4H multi-hour swing target (+90% ROE at 20x)
-MIN_RR_RATIO = 1.55     # Minimum Reward-to-Risk ratio
+# Exchange & Leverage Guardrails Only (No Fixed SL/TP Floors — All Dynamic Per Coin)
+EXCHANGE_MIN_SL_PCT = 0.45   # Minimum buffer above Binance/Bybit taker fees + spread
+HARD_MAX_SL_PCT = 1.85       # Hard cap (~37% ROE at 20x) to keep safe liquidation cushion
+MIN_RR_RATIO = 1.45          # Minimum Reward-to-Risk ratio after structural wall check
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Mozilla/5.0 SwingScanner/2.1"})
-
+SESSION.headers.update({"User-Agent": "Mozilla/5.0 SwingScanner/3.0"})
 
 def fetch_klines(symbol: str, interval: str = "1h", limit: int = 200) -> pd.DataFrame:
     """Fetch OHLCV klines with automatic fallback (Binance Futures -> Binance Vision -> Bybit)."""
@@ -48,7 +44,6 @@ def fetch_klines(symbol: str, interval: str = "1h", limit: int = 200) -> pd.Data
         "taker_buy_quote", "ignore"
     ]
 
-    # 1. Try Binance Futures & Binance Vision Mirror
     for base_url, endpoint in [
         (BINANCE_FAPI_BASE, "/fapi/v1/klines"),
         (BINANCE_VISION_BASE, "/api/v3/klines"),
@@ -72,8 +67,7 @@ def fetch_klines(symbol: str, interval: str = "1h", limit: int = 200) -> pd.Data
         except Exception:
             pass
 
-    # 2. Fallback to Bybit Linear Perpetuals (works globally on Streamlit Cloud)
-    bybit_tf = {"1h": "60", "4h": "240", "1d": "D"}.get(interval, "60")
+    bybit_tf = {"15m": "15", "1h": "60", "4h": "240", "1d": "D"}.get(interval, "60")
     try:
         resp = SESSION.get(
             f"{BYBIT_V5_BASE}/v5/market/kline",
@@ -98,12 +92,10 @@ def fetch_klines(symbol: str, interval: str = "1h", limit: int = 200) -> pd.Data
 
     return pd.DataFrame()
 
-
 def fetch_funding_and_oi(symbol: str) -> dict:
     """Fetch funding rate and 1H Open Interest delta (%) with Bybit fallback."""
     out = {"funding_rate": 0.0, "oi_delta_pct": 0.0}
 
-    # Try Binance Futures first
     try:
         r_prem = SESSION.get(
             f"{BINANCE_FAPI_BASE}/fapi/v1/premiumIndex",
@@ -132,7 +124,6 @@ def fetch_funding_and_oi(symbol: str) -> dict:
     except Exception:
         pass
 
-    # Fallback to Bybit V5 Open Interest & Funding
     try:
         r_bybit = SESSION.get(
             f"{BYBIT_V5_BASE}/v5/market/open-interest",
@@ -150,7 +141,6 @@ def fetch_funding_and_oi(symbol: str) -> dict:
         pass
 
     return out
-
 
 def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
     """Attach EMA, RSI, ATR, ADX, Bollinger Bands, Keltner Channels, and RVOL."""
@@ -208,7 +198,6 @@ def compute_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     return df
 
-
 def find_swing_levels(df: pd.DataFrame, lookback: int = 48, order: int = 3) -> dict:
     """Identify recent structural swing highs and swing lows on 1H/4H data."""
     if df.empty or len(df) < lookback:
@@ -258,7 +247,6 @@ def _candle_parts(row: pd.Series) -> dict:
         "bearish": c < o,
     }
 
-
 def detect_swing_patterns(df: pd.DataFrame, tf_label: str = "1H") -> dict:
     """Detect 1H / 4H candlestick and multi-bar chart patterns for score boosting."""
     result = {"long_boost": 0, "short_boost": 0, "long_tags": [], "short_tags": []}
@@ -272,12 +260,12 @@ def detect_swing_patterns(df: pd.DataFrame, tf_label: str = "1H") -> dict:
 
     # 1. Hammer / Bullish Pin Bar
     if c_last["lower_pct"] >= 0.55 and c_last["upper_pct"] <= 0.20 and c_last["body_pct"] <= 0.35:
-        result["long_boost"] += int(round(8 * mult))
+        result["long_boost"] += int(round(5 * mult))
         result["long_tags"].append(f"{tf_label}-Hammer")
 
     # 2. Shooting Star / Bearish Pin Bar
     if c_last["upper_pct"] >= 0.55 and c_last["lower_pct"] <= 0.20 and c_last["body_pct"] <= 0.35:
-        result["short_boost"] += int(round(8 * mult))
+        result["short_boost"] += int(round(5 * mult))
         result["short_tags"].append(f"{tf_label}-ShootingStar")
 
     # 3. Bullish Engulfing
@@ -288,7 +276,7 @@ def detect_swing_patterns(df: pd.DataFrame, tf_label: str = "1H") -> dict:
         and c_last["open"] <= c_prev1["close"]
         and c_last["body"] > c_prev1["body"] * 1.15
     ):
-        result["long_boost"] += int(round(10 * mult))
+        result["long_boost"] += int(round(6 * mult))
         result["long_tags"].append(f"{tf_label}-BullEngulf")
 
     # 4. Bearish Engulfing
@@ -299,7 +287,7 @@ def detect_swing_patterns(df: pd.DataFrame, tf_label: str = "1H") -> dict:
         and c_last["open"] >= c_prev1["close"]
         and c_last["body"] > c_prev1["body"] * 1.15
     ):
-        result["short_boost"] += int(round(10 * mult))
+        result["short_boost"] += int(round(6 * mult))
         result["short_tags"].append(f"{tf_label}-BearEngulf")
 
     # 5. Morning Star (3-bar bullish reversal)
@@ -311,7 +299,7 @@ def detect_swing_patterns(df: pd.DataFrame, tf_label: str = "1H") -> dict:
         and c_last["body_pct"] >= 0.45
         and c_last["close"] > (c_prev2["open"] + c_prev2["close"]) / 2.0
     ):
-        result["long_boost"] += int(round(12 * mult))
+        result["long_boost"] += int(round(7 * mult))
         result["long_tags"].append(f"{tf_label}-MorningStar")
 
     # 6. Evening Star (3-bar bearish reversal)
@@ -323,7 +311,7 @@ def detect_swing_patterns(df: pd.DataFrame, tf_label: str = "1H") -> dict:
         and c_last["body_pct"] >= 0.45
         and c_last["close"] < (c_prev2["open"] + c_prev2["close"]) / 2.0
     ):
-        result["short_boost"] += int(round(12 * mult))
+        result["short_boost"] += int(round(7 * mult))
         result["short_tags"].append(f"{tf_label}-EveningStar")
 
     # 7. Bull / Bear Flag Breakout
@@ -337,11 +325,11 @@ def detect_swing_patterns(df: pd.DataFrame, tf_label: str = "1H") -> dict:
         flag_span = (flag_high - flag_low) / max(flag_low, 1e-9)
 
         if pole_move >= 0.025 and flag_span <= abs(pole_move) * 0.65 and c_last["close"] > flag_high:
-            result["long_boost"] += int(round(11 * mult))
+            result["long_boost"] += int(round(7 * mult))
             result["long_tags"].append(f"{tf_label}-BullFlag")
 
         if pole_move <= -0.025 and flag_span <= abs(pole_move) * 0.65 and c_last["close"] < flag_low:
-            result["short_boost"] += int(round(11 * mult))
+            result["short_boost"] += int(round(7 * mult))
             result["short_tags"].append(f"{tf_label}-BearFlag")
 
     # 8. Double Bottom ("W") / Double Top ("M") Neckline Break on 1H
@@ -353,7 +341,7 @@ def detect_swing_patterns(df: pd.DataFrame, tf_label: str = "1H") -> dict:
         neck_hi = float(win["high"].iloc[4:-2].max())
 
         if abs(l_low - r_low) / max(l_low, 1e-9) <= 0.009 and (neck_hi - l_low) / max(l_low, 1e-9) >= 0.015 and c_last["close"] > neck_hi:
-            result["long_boost"] += 12
+            result["long_boost"] += 8
             result["long_tags"].append("1H-DoubleBottom")
 
         l_hi = float(win["high"].iloc[:mid].max())
@@ -361,13 +349,13 @@ def detect_swing_patterns(df: pd.DataFrame, tf_label: str = "1H") -> dict:
         neck_lo = float(win["low"].iloc[4:-2].min())
 
         if abs(l_hi - r_hi) / max(l_hi, 1e-9) <= 0.009 and (l_hi - neck_lo) / max(neck_lo, 1e-9) >= 0.015 and c_last["close"] < neck_lo:
-            result["short_boost"] += 12
+            result["short_boost"] += 8
             result["short_tags"].append("1H-DoubleTop")
 
     return result
 # ==============================================================================
 # ENGINE.PY — PART 3 OF 4
-# BTC 4H/1D REGIME GUARD, 7-DAY RANGE FILTER & 5 BIG-MOVE SETUP DETECTORS
+# BTC 4H/1D REGIME GUARD, 7-DAY RANGE FILTER & 5 ADX/VOLUME-GATED SETUPS
 # ==============================================================================
 
 def get_btc_swing_regime() -> dict:
@@ -409,7 +397,6 @@ def get_btc_swing_regime() -> dict:
         "summary": f"BTC {bias} | 4H ADX {adx_4h:.1f}",
     }
 
-
 def check_7d_range_guard(df_1h: pd.DataFrame, side: str, setup_type: str) -> tuple[bool, str]:
     """Block chasing extreme 7-day highs/lows unless setup is BREAK-RETEST or SQUEEZE."""
     if len(df_1h) < 168:
@@ -427,9 +414,8 @@ def check_7d_range_guard(df_1h: pd.DataFrame, side: str, setup_type: str) -> tup
         return False, f"Near 7D Low ({pos:.0f}%)"
     return True, f"7D Pos {pos:.0f}%"
 
-
 def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.DataFrame, swings_4h: dict) -> dict | None:
-    """Detect Pullback, Break-Retest, Squeeze, Liquidity Sweep, or Reversal setups."""
+    """Detect Pullback, Break-Retest, Squeeze, Liquidity Sweep, or Reversal with ADX & RVOL gates."""
     if len(df_1h) < 60 or len(df_4h) < 60 or len(df_1d) < 60:
         return None
 
@@ -439,6 +425,7 @@ def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.Da
     price = float(live["close"])
     e21, e50 = float(c1["ema21"]), float(c1["ema50"])
     rsi, rvol, taker = float(c1["rsi"]), float(c1["rvol"]), float(c1["taker_ratio"])
+    adx_1h, adx_4h = float(c1["adx"]), float(c4["adx"])
 
     b1h = float(c1["close"]) > e21 and e21 > e50
     s1h = float(c1["close"]) < e21 and e21 < e50
@@ -451,24 +438,25 @@ def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.Da
     sh4, sl4 = swings_4h.get("swing_high", np.nan), swings_4h.get("swing_low", np.nan)
     cands = []
 
-    # 1. PULLBACK (1H + 4H + 1D Aligned)
-    if b1h and b4h and b1d and (float(c1["low"]) <= e21 * 1.006 or dist_e21 <= 1.50):
-        if float(c1["close"]) > e21 and 42.0 <= rsi <= 66.0 and rvol >= 0.85:
-            sc = 72 + (6 if taker >= 0.52 else 0) + (5 if rvol >= 1.15 else 0)
-            cands.append({"side": "LONG", "setup": "PULLBACK", "base_score": sc, "reason": f"1H+4H+1D Bull Pullback ({dist_e21:.2f}% from EMA21)"})
+    # 1. PULLBACK (Requires ADX >= 20 trend & RVOL >= 1.10x real volume)
+    if adx_1h >= 20.0 and adx_4h >= 19.0 and rvol >= 1.10:
+        if b1h and b4h and b1d and (float(c1["low"]) <= e21 * 1.006 or dist_e21 <= 1.35):
+            if float(c1["close"]) > e21 and 44.0 <= rsi <= 65.0 and taker >= 0.52:
+                sc = 72 + (5 if rvol >= 1.35 else 0) + (4 if adx_1h >= 25.0 else 0)
+                cands.append({"side": "LONG", "setup": "PULLBACK", "base_score": sc, "reason": f"1H+4H+1D Pullback (ADX {adx_1h:.0f}, {rvol:.2f}x RVOL)"})
 
-    if s1h and s4h and s1d and (float(c1["high"]) >= e21 * 0.994 or dist_e21 <= 1.50):
-        if float(c1["close"]) < e21 and 34.0 <= rsi <= 58.0 and rvol >= 0.85:
-            sc = 72 + (6 if taker <= 0.48 else 0) + (5 if rvol >= 1.15 else 0)
-            cands.append({"side": "SHORT", "setup": "PULLBACK", "base_score": sc, "reason": f"1H+4H+1D Bear Bounce ({dist_e21:.2f}% from EMA21)"})
+        if s1h and s4h and s1d and (float(c1["high"]) >= e21 * 0.994 or dist_e21 <= 1.35):
+            if float(c1["close"]) < e21 and 35.0 <= rsi <= 56.0 and taker <= 0.48:
+                sc = 72 + (5 if rvol >= 1.35 else 0) + (4 if adx_1h >= 25.0 else 0)
+                cands.append({"side": "SHORT", "setup": "PULLBACK", "base_score": sc, "reason": f"1H+4H+1D Bounce (ADX {adx_1h:.0f}, {rvol:.2f}x RVOL)"})
 
     # 2. BREAK & RETEST (4H Level Throwback / Retest)
     if not np.isnan(sh4) and b4h and (float(p1["close"]) > sh4 or float(df_1h["close"].iloc[-4]) > sh4):
-        if abs(float(c1["low"]) - sh4) / sh4 <= 0.0085 and float(c1["close"]) > sh4 and rvol >= 1.05:
+        if abs(float(c1["low"]) - sh4) / sh4 <= 0.0080 and float(c1["close"]) > sh4 and rvol >= 1.15:
             cands.append({"side": "LONG", "setup": "BREAK-RETEST", "base_score": 76, "reason": f"4H Resistance Break & Retest at {sh4:.4f}"})
 
     if not np.isnan(sl4) and s4h and (float(p1["close"]) < sl4 or float(df_1h["close"].iloc[-4]) < sl4):
-        if abs(float(c1["high"]) - sl4) / sl4 <= 0.0085 and float(c1["close"]) < sl4 and rvol >= 1.05:
+        if abs(float(c1["high"]) - sl4) / sl4 <= 0.0080 and float(c1["close"]) < sl4 and rvol >= 1.15:
             cands.append({"side": "SHORT", "setup": "BREAK-RETEST", "base_score": 76, "reason": f"4H Support Breakdown & Retest at {sl4:.4f}"})
 
     # 3. VOLATILITY SQUEEZE EXPANSION
@@ -479,10 +467,10 @@ def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.Da
             cands.append({"side": "SHORT", "setup": "SQUEEZE", "base_score": 78, "reason": f"1H Squeeze Expansion Down ({rvol:.2f}x RVOL)"})
 
     # 4. LIQUIDITY SWEEP REVERSAL
-    if not np.isnan(sl4) and float(c1["low"]) < sl4 * 0.997 and float(c1["close"]) > sl4 and rvol >= 1.25 and rsi <= 46.0:
+    if not np.isnan(sl4) and float(c1["low"]) < sl4 * 0.997 and float(c1["close"]) > sl4 and rvol >= 1.30 and rsi <= 45.0:
         cands.append({"side": "LONG", "setup": "LIQ-SWEEP", "base_score": 75, "reason": f"Liquidity Sweep Below 4H Low ({sl4:.4f})"})
 
-    if not np.isnan(sh4) and float(c1["high"]) > sh4 * 1.003 and float(c1["close"]) < sh4 and rvol >= 1.25 and rsi >= 54.0:
+    if not np.isnan(sh4) and float(c1["high"]) > sh4 * 1.003 and float(c1["close"]) < sh4 and rvol >= 1.30 and rsi >= 55.0:
         cands.append({"side": "SHORT", "setup": "LIQ-SWEEP", "base_score": 75, "reason": f"Liquidity Sweep Above 4H High ({sh4:.4f})"})
 
     # 5. TREND REVERSAL (EMA21/50 Cross + Volume Surge)
@@ -498,7 +486,7 @@ def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.Da
     return cands[0]
 # ==============================================================================
 # ENGINE.PY — PART 4 OF 4
-# STRUCTURAL SL/TP (20X ISOLATED), PATTERN BOOSTING & PARALLEL MULTI-COIN SCANNER
+# DATA-DRIVEN ~1-HOUR SL/TP ENGINE, VOLUME-GATED PATTERN BOOST & SCANNER
 # ==============================================================================
 
 def calculate_swing_levels(
@@ -509,34 +497,57 @@ def calculate_swing_levels(
     leverage: int = 20,
     margin_usd: float = 20.0,
 ) -> dict | None:
-    """Compute structural SL & single 100% TP bounded by 20x isolated safety."""
+    """Compute per-coin data-driven SL & ~1-hour TP from live 1H ATR, wicks, RVOL & walls."""
     price = float(df_1h["close"].iloc[-1])
     atr_1h = float(df_1h["atr"].iloc[-2])
-    atr_4h = float(df_4h["atr"].iloc[-2])
+    atr_1h_pct = (atr_1h / max(price, 1e-9)) * 100.0
+    rvol_1h = float(df_1h["rvol"].iloc[-2])
+    adx_1h = float(df_1h["adx"].iloc[-2])
 
+    # 20x Isolated liquidation protection
     liq_dist_pct = (100.0 / max(leverage, 1)) * 0.90
-    hard_max_sl = min(MAX_SL_PCT, max(1.0, liq_dist_pct - 2.20))
+    max_safe_sl = min(HARD_MAX_SL_PCT, max(0.85, liq_dist_pct - 2.20))
 
-    recent_low = float(df_1h["low"].iloc[-8:-1].min())
-    recent_high = float(df_1h["high"].iloc[-8:-1].max())
+    # Data-driven SL bounds based on this coin's own 1H ATR
+    dyn_min_sl = max(EXCHANGE_MIN_SL_PCT, 0.72 * atr_1h_pct)
+    dyn_max_sl = min(max_safe_sl, max(dyn_min_sl + 0.25, 1.35 * atr_1h_pct))
+
+    # Recent 4-hour local wick protection (4 closed 1H bars)
+    local_low = float(df_1h["low"].iloc[-5:-1].min())
+    local_high = float(df_1h["high"].iloc[-5:-1].max())
+
+    # Expected ~1-hour expansion factor based on live RVOL & ADX speed
+    speed_mult = 1.25 + min(0.35, max(0.0, (rvol_1h - 1.0) * 0.45)) + (0.12 if adx_1h >= 25.0 else 0.0)
+    if setup_type in ("SQUEEZE", "BREAK-RETEST"):
+        speed_mult += 0.15
+
+    raw_1h_move_pct = atr_1h_pct * speed_mult
 
     if side == "LONG":
-        raw_sl = min(recent_low - 0.35 * atr_1h, price - 1.35 * atr_1h)
-        sl_pct = max(MIN_SL_PCT, min(hard_max_sl, ((price - raw_sl) / price) * 100.0))
+        wick_sl_pct = ((price - (local_low - 0.25 * atr_1h)) / price) * 100.0
+        sl_pct = max(dyn_min_sl, min(dyn_max_sl, wick_sl_pct))
         sl_price = price * (1.0 - sl_pct / 100.0)
 
-        rr_mult = 1.95 if setup_type in ("BREAK-RETEST", "SQUEEZE") else 1.75
-        atr_target_pct = ((1.45 * atr_4h) / price) * 100.0
-        tp_pct = min(MAX_TP_PCT, max(MIN_TP_PCT, sl_pct * rr_mult, atr_target_pct))
+        # Clamp TP just before nearest 24H/4H overhead resistance wall so it stays realistic
+        wall_high = float(df_1h["high"].iloc[-24:-1].max())
+        wall_room_pct = ((wall_high - price) / price) * 100.0 * 0.92
+        tp_pct = raw_1h_move_pct
+        if wall_room_pct >= sl_pct * MIN_RR_RATIO:
+            tp_pct = min(tp_pct, wall_room_pct)
+        tp_pct = max(tp_pct, sl_pct * MIN_RR_RATIO)
         tp_price = price * (1.0 + tp_pct / 100.0)
     else:
-        raw_sl = max(recent_high + 0.35 * atr_1h, price + 1.35 * atr_1h)
-        sl_pct = max(MIN_SL_PCT, min(hard_max_sl, ((raw_sl - price) / price) * 100.0))
+        wick_sl_pct = (((local_high + 0.25 * atr_1h) - price) / price) * 100.0
+        sl_pct = max(dyn_min_sl, min(dyn_max_sl, wick_sl_pct))
         sl_price = price * (1.0 + sl_pct / 100.0)
 
-        rr_mult = 1.95 if setup_type in ("BREAK-RETEST", "SQUEEZE") else 1.75
-        atr_target_pct = ((1.45 * atr_4h) / price) * 100.0
-        tp_pct = min(MAX_TP_PCT, max(MIN_TP_PCT, sl_pct * rr_mult, atr_target_pct))
+        # Clamp TP just above nearest 24H/4H support floor so it stays realistic
+        wall_low = float(df_1h["low"].iloc[-24:-1].min())
+        wall_room_pct = ((price - wall_low) / price) * 100.0 * 0.92
+        tp_pct = raw_1h_move_pct
+        if wall_room_pct >= sl_pct * MIN_RR_RATIO:
+            tp_pct = min(tp_pct, wall_room_pct)
+        tp_pct = max(tp_pct, sl_pct * MIN_RR_RATIO)
         tp_price = price * (1.0 - tp_pct / 100.0)
 
     rr_ratio = tp_pct / max(sl_pct, 1e-9)
@@ -544,8 +555,8 @@ def calculate_swing_levels(
         return None
 
     notional = margin_usd * leverage
-    atr_1h_pct = max((atr_1h / price) * 100.0, 0.35)
-    est_hours = max(2, min(18, int(round((tp_pct / atr_1h_pct) * 1.4))))
+    eff_hourly_rate = max(atr_1h_pct * max(0.85, min(1.35, rvol_1h * 0.85)), 0.25)
+    est_mins = max(35, min(150, int(round((tp_pct / eff_hourly_rate) * 60.0))))
 
     return {
         "entry": price,
@@ -556,9 +567,8 @@ def calculate_swing_levels(
         "rr": round(rr_ratio, 2),
         "est_profit_usd": round(notional * (tp_pct / 100.0), 2),
         "est_loss_usd": round(notional * (sl_pct / 100.0), 2),
-        "est_hours": f"~{est_hours}h–{est_hours + 3}h",
+        "est_hours": f"~{est_mins}m–{est_mins + 30}m",
     }
-
 
 def scan_single_coin(
     symbol: str,
@@ -567,7 +577,7 @@ def scan_single_coin(
     margin_usd: float = 20.0,
     min_score: int = 75,
 ) -> dict:
-    """Analyze one coin across 1H, 4H, and 1D and return a structured signal/status dict."""
+    """Analyze one coin across 1H, 4H, and 1D and return a data-driven signal/status dict."""
     base_row = {
         "symbol": symbol,
         "status": "NO SIGNAL",
@@ -598,13 +608,14 @@ def scan_single_coin(
         return base_row
 
     base_row["price"] = float(df_1h["close"].iloc[-1])
-    base_row["rvol"] = round(float(df_1h["rvol"].iloc[-2]), 2)
+    rvol_1h = float(df_1h["rvol"].iloc[-2])
+    base_row["rvol"] = round(rvol_1h, 2)
 
     swings_4h = find_swing_levels(df_4h, lookback=48, order=3)
     setup = detect_big_move_setup(df_1h, df_4h, df_1d, swings_4h)
 
     if setup is None:
-        base_row["note"] = "Waiting for 1H-4H setup trigger"
+        base_row["note"] = f"Waiting for ADX/Vol setup (1H ADX {df_1h['adx'].iloc[-2]:.0f} | RVOL {rvol_1h:.2f}x)"
         return base_row
 
     side, setup_type = setup["side"], setup["setup"]
@@ -621,18 +632,20 @@ def scan_single_coin(
         base_row["note"] = f"Blocked: {range_note}"
         return base_row
 
+    # Pattern boost only counts when volume confirms (RVOL >= 1.05x) and is capped at +10
     pat_1h = detect_swing_patterns(df_1h, "1H")
     pat_4h = detect_swing_patterns(df_4h, "4H")
-    pat_boost = (pat_1h["long_boost"] + pat_4h["long_boost"]) if side == "LONG" else (pat_1h["short_boost"] + pat_4h["short_boost"])
+    raw_pat_boost = (pat_1h["long_boost"] + pat_4h["long_boost"]) if side == "LONG" else (pat_1h["short_boost"] + pat_4h["short_boost"])
+    pat_boost = min(raw_pat_boost, 10) if rvol_1h >= 1.05 else 0
     pat_tags = (pat_4h["long_tags"] + pat_1h["long_tags"]) if side == "LONG" else (pat_4h["short_tags"] + pat_1h["short_tags"])
 
     deriv = fetch_funding_and_oi(symbol)
     oi_delta = deriv["oi_delta_pct"]
     funding = deriv["funding_rate"]
-    oi_boost = 4 if oi_delta > 0.35 else (2 if oi_delta > 0.0 else 0)
+    oi_boost = 4 if oi_delta > 0.35 else (2 if oi_delta > 0.05 else 0)
     fund_boost = 2 if (side == "LONG" and funding < 0.03) or (side == "SHORT" and funding > -0.03) else 0
 
-    total_score = min(100, setup["base_score"] + min(pat_boost, 18) + oi_boost + fund_boost)
+    total_score = min(100, setup["base_score"] + pat_boost + oi_boost + fund_boost)
     if total_score < min_score:
         base_row["note"] = f"{setup_type} ({side}) score {total_score} < {min_score}"
         return base_row
@@ -642,6 +655,7 @@ def scan_single_coin(
         base_row["note"] = f"{setup_type} ({side}) R:R below {MIN_RR_RATIO}x"
         return base_row
 
+    atr_pct_now = float(df_1h["atr_pct"].iloc[-2])
     return {
         "symbol": symbol,
         "status": "ACTIVE SIGNAL",
@@ -658,11 +672,10 @@ def scan_single_coin(
         "est_loss": levels["est_loss_usd"],
         "est_time": levels["est_hours"],
         "patterns": ", ".join(pat_tags) if pat_tags else "Trend/Vol Core",
-        "rvol": base_row["rvol"],
+        "rvol": round(rvol_1h, 2),
         "oi_delta": round(oi_delta, 2),
-        "note": f"{setup['reason']} | {range_note}",
+        "note": f"{setup['reason']} | 1H ATR {atr_pct_now:.2f}% | {range_note}",
     }
-
 
 def run_swing_scanner(
     coins: list[str] | None = None,
