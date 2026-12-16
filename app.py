@@ -151,8 +151,9 @@ with st.sidebar:
         st.session_state.alerted_keys = set()
         st.info("Alert memory cleared.")
 # ==============================================================================
+# ==============================================================================
 # APP.PY — PART 2 OF 2
-# NON-BLOCKING FRAGMENT COUNTDOWN, INSTANT RE-SCAN ON INPUT & MARKET MATRIX
+# NON-BLOCKING FRAGMENT COUNTDOWN, CLEAN STATUS TRANSITION & DYNAMIC MATRIX
 # ==============================================================================
 
 def fmt_price(val: float) -> str:
@@ -189,6 +190,9 @@ def trigger_scan(status_box=None):
     st.session_state.last_scanned_coins = list(selected_coins)
     st.session_state.last_min_score = int(min_score)
 
+    if status_box is not None:
+        status_box.empty()
+
     if not df_res.empty:
         active_df = df_res[df_res["status"] == "ACTIVE SIGNAL"]
         new_alert_fired = False
@@ -203,7 +207,7 @@ def trigger_scan(status_box=None):
                 if enable_tg:
                     side_icon = "🟢 LONG" if row["side"] == "LONG" else "🔴 SHORT"
                     tg_msg = (
-                        f"🚨 <b>1H–4H SWING SIGNAL ({leverage}x ISOLATED)</b>\n"
+                        f"🚨 <b>1H DATA-DRIVEN SIGNAL ({leverage}x ISOLATED)</b>\n"
                         f"<b>Pair:</b> {row['symbol']} | {side_icon}\n"
                         f"<b>Setup:</b> [{row['setup']}] | Score: <b>{row['score']}/100</b>\n"
                         f"<b>Patterns:</b> {row['patterns']}\n"
@@ -228,7 +232,7 @@ pkt_now = get_pkt_now()
 st.title("📈 1H–4H Multi-Setup Swing Scanner")
 st.caption(
     f"Mode: **{leverage}x Isolated** | Margin: **${margin_usd:.0f}** | "
-    f"Target: **1.8% – 4.5%** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
+    f"Target: **Dynamic Data-Driven (~1H)** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
 )
 
 col_btn, col_btc, col_status = st.columns([1.0, 1.8, 2.2])
