@@ -19,7 +19,7 @@ DEFAULT_SWING_COINS = [
     "XRPUSDT",
     "DOGEUSDT",
     "SUIUSDT",
-    "BNBUSDT",
+    "LINKUSDT",
     "ZECUSDT",
     "AVAXUSDT",
     "NEARUSDT",
