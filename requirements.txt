@@ -1,4 +1,5 @@
 streamlit
-requests
+streamlit-autorefresh
 pandas
 numpy
+requests
