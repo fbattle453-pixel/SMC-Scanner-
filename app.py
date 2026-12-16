@@ -90,7 +90,9 @@ def send_telegram_message(text: str) -> tuple:
     token, chat_id = get_telegram_creds()
     if not token or not chat_id:
         return False, "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Streamlit Secrets."
-    url = f"https://telegram.org{token}/sendMessage"
+    tg_host = "https://" + "api." + "telegram" + ".org"
+    tg_path = "/" + "bot" + token + "/sendMessage"
+    url = tg_host + tg_path
     try:
         resp = requests.post(
             url,
