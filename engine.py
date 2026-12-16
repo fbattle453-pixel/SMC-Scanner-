@@ -355,6 +355,7 @@ def detect_swing_patterns(df: pd.DataFrame, tf_label: str = "1H") -> dict:
 
     return result
 # ==============================================================================
+# ==============================================================================
 # ENGINE.PY — PART 3 OF 4
 # BTC 4H/1D REGIME GUARD, 7-DAY RANGE FILTER & 5 ADX/VOLUME-GATED SETUPS
 # ==============================================================================
@@ -439,46 +440,46 @@ def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.Da
     sh4, sl4 = swings_4h.get("swing_high", np.nan), swings_4h.get("swing_low", np.nan)
     cands = []
 
-    # 1. PULLBACK (Requires ADX >= 20 trend & RVOL >= 1.10x real volume)
-    if adx_1h >= 20.0 and adx_4h >= 19.0 and rvol >= 1.10:
+    # 1. PULLBACK (Requires ADX >= 20 trend & RVOL >= 0.95x active participation)
+    if adx_1h >= 20.0 and adx_4h >= 19.0 and rvol >= 0.95:
         if b1h and b4h and b1d and (float(c1["low"]) <= e21 * 1.006 or dist_e21 <= 1.35):
             if float(c1["close"]) > e21 and 44.0 <= rsi <= 65.0 and taker >= 0.52:
-                sc = 72 + (5 if rvol >= 1.35 else 0) + (4 if adx_1h >= 25.0 else 0)
+                sc = 73 + (4 if rvol >= 1.25 else 0) + (4 if adx_1h >= 25.0 else 0)
                 cands.append({"side": "LONG", "setup": "PULLBACK", "base_score": sc, "reason": f"1H+4H+1D Pullback (ADX {adx_1h:.0f}, {rvol:.2f}x RVOL)"})
 
         if s1h and s4h and s1d and (float(c1["high"]) >= e21 * 0.994 or dist_e21 <= 1.35):
             if float(c1["close"]) < e21 and 35.0 <= rsi <= 56.0 and taker <= 0.48:
-                sc = 72 + (5 if rvol >= 1.35 else 0) + (4 if adx_1h >= 25.0 else 0)
+                sc = 73 + (4 if rvol >= 1.25 else 0) + (4 if adx_1h >= 25.0 else 0)
                 cands.append({"side": "SHORT", "setup": "PULLBACK", "base_score": sc, "reason": f"1H+4H+1D Bounce (ADX {adx_1h:.0f}, {rvol:.2f}x RVOL)"})
 
     # 2. BREAK & RETEST (4H Level Throwback / Retest)
     if not np.isnan(sh4) and b4h and (float(p1["close"]) > sh4 or float(df_1h["close"].iloc[-4]) > sh4):
-        if abs(float(c1["low"]) - sh4) / sh4 <= 0.0080 and float(c1["close"]) > sh4 and rvol >= 1.15:
+        if abs(float(c1["low"]) - sh4) / sh4 <= 0.0080 and float(c1["close"]) > sh4 and rvol >= 1.00:
             cands.append({"side": "LONG", "setup": "BREAK-RETEST", "base_score": 76, "reason": f"4H Resistance Break & Retest at {sh4:.4f}"})
 
     if not np.isnan(sl4) and s4h and (float(p1["close"]) < sl4 or float(df_1h["close"].iloc[-4]) < sl4):
-        if abs(float(c1["high"]) - sl4) / sl4 <= 0.0080 and float(c1["close"]) < sl4 and rvol >= 1.15:
+        if abs(float(c1["high"]) - sl4) / sl4 <= 0.0080 and float(c1["close"]) < sl4 and rvol >= 1.00:
             cands.append({"side": "SHORT", "setup": "BREAK-RETEST", "base_score": 76, "reason": f"4H Support Breakdown & Retest at {sl4:.4f}"})
 
     # 3. VOLATILITY SQUEEZE EXPANSION
-    if bool(df_1h["squeeze_on"].iloc[-5:-2].any()) and rvol >= 1.35:
+    if bool(df_1h["squeeze_on"].iloc[-5:-2].any()) and rvol >= 1.30:
         if b4h and float(c1["close"]) > float(c1["bb_upper"]) and taker >= 0.53:
             cands.append({"side": "LONG", "setup": "SQUEEZE", "base_score": 78, "reason": f"1H Squeeze Expansion Up ({rvol:.2f}x RVOL)"})
         if s4h and float(c1["close"]) < float(c1["bb_lower"]) and taker <= 0.47:
             cands.append({"side": "SHORT", "setup": "SQUEEZE", "base_score": 78, "reason": f"1H Squeeze Expansion Down ({rvol:.2f}x RVOL)"})
 
     # 4. LIQUIDITY SWEEP REVERSAL
-    if not np.isnan(sl4) and float(c1["low"]) < sl4 * 0.997 and float(c1["close"]) > sl4 and rvol >= 1.30 and rsi <= 45.0:
+    if not np.isnan(sl4) and float(c1["low"]) < sl4 * 0.997 and float(c1["close"]) > sl4 and rvol >= 1.25 and rsi <= 45.0:
         cands.append({"side": "LONG", "setup": "LIQ-SWEEP", "base_score": 75, "reason": f"Liquidity Sweep Below 4H Low ({sl4:.4f})"})
 
-    if not np.isnan(sh4) and float(c1["high"]) > sh4 * 1.003 and float(c1["close"]) < sh4 and rvol >= 1.30 and rsi >= 55.0:
+    if not np.isnan(sh4) and float(c1["high"]) > sh4 * 1.003 and float(c1["close"]) < sh4 and rvol >= 1.25 and rsi >= 55.0:
         cands.append({"side": "SHORT", "setup": "LIQ-SWEEP", "base_score": 75, "reason": f"Liquidity Sweep Above 4H High ({sh4:.4f})"})
 
     # 5. TREND REVERSAL (EMA21/50 Cross + Volume Surge)
-    if float(p1["ema21"]) <= float(p1["ema50"]) and e21 > e50 and float(c1["close"]) > e21 and rvol >= 1.30 and taker >= 0.53:
+    if float(p1["ema21"]) <= float(p1["ema50"]) and e21 > e50 and float(c1["close"]) > e21 and rvol >= 1.25 and taker >= 0.53:
         cands.append({"side": "LONG", "setup": "REVERSAL", "base_score": 74, "reason": f"1H Bullish Reversal (EMA21/50 Cross + {rvol:.2f}x RVOL)"})
 
-    if float(p1["ema21"]) >= float(p1["ema50"]) and e21 < e50 and float(c1["close"]) < e21 and rvol >= 1.30 and taker <= 0.47:
+    if float(p1["ema21"]) >= float(p1["ema50"]) and e21 < e50 and float(c1["close"]) < e21 and rvol >= 1.25 and taker <= 0.47:
         cands.append({"side": "SHORT", "setup": "REVERSAL", "base_score": 74, "reason": f"1H Bearish Reversal (EMA21/50 Cross + {rvol:.2f}x RVOL)"})
 
     if not cands:
