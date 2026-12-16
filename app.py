@@ -1,6 +1,6 @@
 # ==============================================================================
 # APP.PY — PART 1 OF 2
-# 1H-4H SWING SCANNER DASHBOARD (20X ISOLATED | LIVE STATUS & COUNTDOWN)
+# 1H-4H SWING SCANNER DASHBOARD (CUSTOM COIN INPUT + LIVE COUNTDOWN)
 # ==============================================================================
 
 import time
@@ -65,6 +65,8 @@ if "last_scan_time" not in st.session_state:
     st.session_state.last_scan_time = "Never"
 if "next_scan_dt" not in st.session_state:
     st.session_state.next_scan_dt = None
+if "force_rescan" not in st.session_state:
+    st.session_state.force_rescan = False
 
 # ==============================================================================
 # SIDEBAR CONFIGURATION
@@ -72,11 +74,33 @@ if "next_scan_dt" not in st.session_state:
 with st.sidebar:
     st.header("⚙️ 1H–4H Swing Settings")
 
-    selected_coins = st.multiselect(
-        "Watchlist (12 High-Movement Coins)",
+    base_selected = st.multiselect(
+        "Default Watchlist",
         options=DEFAULT_SWING_COINS,
         default=DEFAULT_SWING_COINS,
     )
+
+    custom_coins_raw = st.text_input(
+        "➕ Add Custom Coins (comma-separated)",
+        value="",
+        placeholder="e.g. LINK, TONUSDT, AAVE",
+        help="Type symbols like LINK or LINKUSDT separated by commas. 'USDT' is added automatically if omitted.",
+    )
+
+    # Parse & normalize custom coins
+    custom_list = []
+    if custom_coins_raw.strip():
+        for raw_item in custom_coins_raw.split(","):
+            sym = raw_item.strip().upper()
+            if sym:
+                if not sym.endswith("USDT"):
+                    sym = f"{sym}USDT"
+                if sym not in base_selected and sym not in custom_list:
+                    custom_list.append(sym)
+
+    selected_coins = list(base_selected) + custom_list
+    if custom_list:
+        st.caption(f"✅ Active Custom Coins: **{', '.join(custom_list)}**")
 
     leverage = st.selectbox(
         "Isolated Leverage",
@@ -105,7 +129,7 @@ with st.sidebar:
         max_value=95,
         value=75,
         step=1,
-        help="75 catches daily 1H+4H+1D setups; 82+ requires pattern or high-volume confirmation.",
+        help="75 catches daily 1H+4H+1D setups; 80+ requires pattern or high-volume confirmation.",
     )
 
     auto_refresh = st.toggle("Auto-Scan Every 5 Minutes (24/7 Swing)", value=True)
@@ -129,7 +153,7 @@ with st.sidebar:
         st.info("Alert memory cleared.")
 # ==============================================================================
 # APP.PY — PART 2 OF 2
-# LIVE SCANNER STATUS & COUNTDOWN, ACTIVE SIGNAL CARDS & 12-COIN MATRIX
+# LIVE SCANNER STATUS & COUNTDOWN, ACTIVE SIGNAL CARDS & DYNAMIC COIN MATRIX
 # ==============================================================================
 
 def fmt_price(val: float) -> str:
@@ -143,11 +167,13 @@ def fmt_price(val: float) -> str:
 
 def trigger_scan(status_box=None):
     if not selected_coins:
-        st.warning("Select at least one coin in the sidebar.")
+        st.warning("Select at least one coin or add a custom symbol in the sidebar.")
         return
 
     if status_box is not None:
-        status_box.warning("🔄 **SCANNING NOW...** Fetching live 1H, 4H & 1D candles across 12 coins...")
+        status_box.warning(
+            f"🔄 **SCANNING NOW...** Fetching live 1H, 4H & 1D candles across {len(selected_coins)} coins..."
+        )
 
     df_res, btc_info = run_swing_scanner(
         coins=selected_coins,
@@ -211,7 +237,8 @@ with col_btn:
 with col_status:
     status_placeholder = st.empty()
 
-if scan_clicked or (st.session_state.last_scan_df.empty and selected_coins):
+if scan_clicked or st.session_state.force_rescan or (st.session_state.last_scan_df.empty and selected_coins):
+    st.session_state.force_rescan = False
     trigger_scan(status_placeholder)
 
 btc_reg = st.session_state.last_btc_regime
@@ -255,7 +282,7 @@ if not df_display.empty:
                     st.caption(sig["note"])
 
     st.divider()
-    st.subheader("📊 Full 12-Coin 1H–4H Market Matrix")
+    st.subheader(f"📊 Full {len(df_display)}-Coin 1H–4H Market Matrix")
 
     table_df = df_display.copy()
     table_df["price"] = table_df["price"].apply(lambda x: fmt_price(x) if x > 0 else "-")
@@ -280,6 +307,7 @@ if auto_refresh:
         now_loop = get_pkt_now()
         remaining = int((st.session_state.next_scan_dt - now_loop).total_seconds())
         if remaining <= 0:
+            st.session_state.force_rescan = True
             status_placeholder.warning("🔄 **SCANNING NOW...** Starting scheduled 5-minute scan...")
             st.rerun()
         mins, secs = divmod(remaining, 60)
