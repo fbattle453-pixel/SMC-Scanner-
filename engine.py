@@ -26,7 +26,7 @@ MAX_SL_PCT = 0.0160   # 1.60% hard cap (~48% ROE max loss, safe from liquidation
 MIN_RR_RATIO = 1.50   # Minimum Reward-to-Risk ratio required after all resistance checks
 
 SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": "Mozilla/5.0 (ProSixCoinBot/5.0)"})
+SESSION.headers.update({"User-Agent": "Mozilla/5.0 (ProSixCoinBot/5.5)"})
 
 BINANCE_HOSTS = (
     "https://" + "fapi" + ".binance.com",
@@ -208,8 +208,8 @@ def _parse_book_levels(bids: list, asks: list) -> dict:
     best_ask = float(top_ask[0])
     mid = (best_bid + best_ask) / 2.0
     spread_pct = ((best_ask - best_bid) / mid) * 100.0 if mid > 0 else 999.0
-    bid_vol = sum(float(lvl[1]) * float(lvl[0]) for lvl in bids)
-    ask_vol = sum(float(lvl[1]) * float(lvl[0]) for lvl in asks)
+    bid_vol = sum(float(lvl[0]) * float(lvl[1]) for lvl in bids)
+    ask_vol = sum(float(lvl[0]) * float(lvl[1]) for lvl in asks)
     return {"spread_pct": spread_pct, "bid_ask_ratio": (bid_vol / ask_vol) if ask_vol > 0 else 1.0}
 
 def fetch_orderbook_metrics(symbol: str) -> dict:
@@ -259,7 +259,7 @@ def fetch_coin_bundle(symbol: str) -> dict:
             "orderbook": f_book.result(),
         }
 # ==========================================================
-# 3. TECHNICAL INDICATORS & BTC MASTER REGIME GUARD
+# 3. TECHNICAL INDICATORS & 4 FAST SCALP CANDLE PATTERNS
 # ==========================================================
 def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     if df.empty or len(df) < 30:
@@ -311,6 +311,133 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     return df
 
+def detect_scalp_patterns(df: pd.DataFrame, direction: str) -> list:
+    """
+    Detects 4 fast scalping price-action triggers on closed candles:
+    1. Hammer / Shooting Star
+    2. Bullish / Bearish Engulfing
+    3. Morning Star / Evening Star
+    4. Bullish / Bearish Flag Breakout
+    """
+    if df.empty or len(df) < 12:
+        return []
+
+    patterns = []
+    b1 = df.iloc[-2]  # Latest closed candle
+    b2 = df.iloc[-3]  # Previous closed candle
+    b3 = df.iloc[-4]  # 2 candles ago
+
+    o1, h1, l1, c1 = float(b1["open"]), float(b1["high"]), float(b1["low"]), float(b1["close"])
+    o2, h2, l2, c2 = float(b2["open"]), float(b2["high"]), float(b2["low"]), float(b2["close"])
+    o3, h3, l3, c3 = float(b3["open"]), float(b3["high"]), float(b3["low"]), float(b3["close"])
+
+    rng1 = max(h1 - l1, 1e-9)
+    body1 = abs(c1 - o1)
+    upper_wick1 = h1 - max(o1, c1)
+    lower_wick1 = min(o1, c1) - l1
+
+    rng2 = max(h2 - l2, 1e-9)
+    body2 = abs(c2 - o2)
+
+    rng3 = max(h3 - l3, 1e-9)
+    body3 = abs(c3 - o3)
+
+    if direction == "LONG":
+        # 1. Hammer (long lower wick >= 2x body, tiny upper wick, closes in upper 40% of bar)
+        if (
+            body1 > 0
+            and lower_wick1 >= 2.0 * body1
+            and upper_wick1 <= 0.35 * rng1
+            and (c1 - l1) / rng1 >= 0.60
+        ):
+            patterns.append("Hammer")
+
+        # 2. Bullish Engulfing (red bar followed by strong green bar swallowing prior body)
+        if (
+            c2 < o2
+            and c1 > o1
+            and c1 >= o2
+            and o1 <= c2
+            and body1 > body2 * 1.05
+        ):
+            patterns.append("Bullish Engulfing")
+
+        # 3. Morning Star (big red bar -> small indecision bar -> green bar closing above bar 3 midpoint)
+        mid3 = (o3 + c3) / 2.0
+        if (
+            c3 < o3
+            and body3 >= 0.45 * rng3
+            and body2 <= 0.40 * rng2
+            and c1 > o1
+            and body1 >= 0.45 * rng1
+            and c1 > mid3
+        ):
+            patterns.append("Morning Star")
+
+        # 4. Bullish Flag Breakout (strong impulse pole -> 3-4 bar tight pullback -> breakout above flag high)
+        pole = df.iloc[-8:-5]
+        flag = df.iloc[-5:-2]
+        pole_gain = (float(pole["close"].iloc[-1]) - float(pole["open"].iloc[0])) / float(pole["open"].iloc[0])
+        flag_high = float(flag["high"].max())
+        flag_low = float(flag["low"].min())
+        pole_low = float(pole["low"].min())
+        if (
+            pole_gain >= 0.0055
+            and flag_low > pole_low + (float(pole["high"].max()) - pole_low) * 0.45
+            and c1 > o1
+            and c1 > flag_high
+        ):
+            patterns.append("Bullish Flag")
+
+    else:
+        # 1. Shooting Star (long upper wick >= 2x body, tiny lower wick, closes in lower 40% of bar)
+        if (
+            body1 > 0
+            and upper_wick1 >= 2.0 * body1
+            and lower_wick1 <= 0.35 * rng1
+            and (h1 - c1) / rng1 >= 0.60
+        ):
+            patterns.append("Shooting Star")
+
+        # 2. Bearish Engulfing (green bar followed by strong red bar swallowing prior body)
+        if (
+            c2 > o2
+            and c1 < o1
+            and o1 >= c2
+            and c1 <= o2
+            and body1 > body2 * 1.05
+        ):
+            patterns.append("Bearish Engulfing")
+
+        # 3. Evening Star (big green bar -> small indecision bar -> red bar closing below bar 3 midpoint)
+        mid3 = (o3 + c3) / 2.0
+        if (
+            c3 > o3
+            and body3 >= 0.45 * rng3
+            and body2 <= 0.40 * rng2
+            and c1 < o1
+            and body1 >= 0.45 * rng1
+            and c1 < mid3
+        ):
+            patterns.append("Evening Star")
+
+        # 4. Bearish Flag Breakout (sharp drop pole -> 3-4 bar tight bounce -> breakdown below flag low)
+        pole = df.iloc[-8:-5]
+        flag = df.iloc[-5:-2]
+        pole_drop = (float(pole["open"].iloc[0]) - float(pole["close"].iloc[-1])) / float(pole["open"].iloc[0])
+        flag_high = float(flag["high"].max())
+        flag_low = float(flag["low"].min())
+        pole_high = float(pole["high"].max())
+        if (
+            pole_drop >= 0.0055
+            and flag_high < pole_high - (pole_high - float(pole["low"].min())) * 0.45
+            and c1 < o1
+            and c1 < flag_low
+        ):
+            patterns.append("Bearish Flag")
+
+    return patterns
+
 def check_btc_regime() -> dict:
     with ThreadPoolExecutor(max_workers=2) as pool:
         f_5m = pool.submit(fetch_klines, BTC_SYMBOL, "5m", 80)
@@ -349,9 +476,8 @@ def check_btc_regime() -> dict:
         "btc_price": btc_price,
         "btc_adx": btc_adx,
     }
-
 # ==========================================================
-# 4. HIGH-PROBABILITY PULLBACK & CLEAR-ROOM EVALUATOR
+# 4. 8-LAYER EVALUATOR (TREND + VOLUME + CANDLE TRIGGERS)
 # ==========================================================
 def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = DEFAULT_LEVERAGE) -> dict:
     symbol = bundle["symbol"]
@@ -361,7 +487,7 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     df_4h = add_indicators(bundle["df_4h"])
 
     if df_5m.empty or df_15m.empty or df_1h.empty or df_4h.empty:
-        return {"symbol": symbol, "passed": False, "reason": "Incomplete kline data", "score": 0.0}
+        return {"symbol": symbol, "passed": False, "reason": "Incomplete kline data", "score": 0.0, "pattern": "—"}
 
     c5 = df_5m.iloc[-2]
     live_price = float(df_5m.iloc[-1]["close"])
@@ -375,10 +501,12 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     spread_pct = bundle["orderbook"]["spread_pct"]
     book_ratio = bundle["orderbook"]["bid_ask_ratio"]
 
+    # Layer 1: Spread Guard
     max_spread = 0.08 if symbol == "ZECUSDT" else 0.05
     if spread_pct > max_spread:
-        return {"symbol": symbol, "passed": False, "reason": f"Wide spread ({spread_pct:.3f}%)", "score": 0.0}
+        return {"symbol": symbol, "passed": False, "reason": f"Wide spread ({spread_pct:.3f}%)", "score": 0.0, "pattern": "—"}
 
+    # Layer 2: 4-Timeframe Macro & Micro Alignment (5m + 15m + 1h + 4h)
     bull_5m = c5["ema_9"] > c5["ema_21"] and live_price > c5["vwap"]
     bear_5m = c5["ema_9"] < c5["ema_21"] and live_price < c5["vwap"]
 
@@ -397,23 +525,44 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     elif bear_5m and bear_15m and bear_1h and bear_4h:
         direction = "SHORT"
     else:
-        return {"symbol": symbol, "passed": False, "reason": "4-TF trend misaligned (5m/15m/1h/4h)", "score": 0.0}
+        return {"symbol": symbol, "passed": False, "reason": "4-TF trend misaligned (5m/15m/1h/4h)", "score": 0.0, "pattern": "—"}
 
+    # Layer 3: Anti-Top / Anti-Bottom Chasing (24-Hour Range Position)
     high_24h = float(df_1h["high"].iloc[-24:].max())
     low_24h = float(df_1h["low"].iloc[-24:].min())
     range_24h = high_24h - low_24h
     if range_24h > 0:
         pos_in_24h = (live_price - low_24h) / range_24h
         if direction == "LONG" and pos_in_24h > 0.80:
-            return {"symbol": symbol, "passed": False, "reason": f"Chasing 24h top ({pos_in_24h*100:.0f}%)", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "reason": f"Chasing 24h top ({pos_in_24h*100:.0f}%)", "score": 0.0, "pattern": "—"}
         if direction == "SHORT" and pos_in_24h < 0.20:
-            return {"symbol": symbol, "passed": False, "reason": f"Chasing 24h bottom ({pos_in_24h*100:.0f}%)", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "reason": f"Chasing 24h bottom ({pos_in_24h*100:.0f}%)", "score": 0.0, "pattern": "—"}
 
+    # Layer 4: Pullback-Not-Spike Filter (EMA21 Stretch Cap)
     ema21_dist_pct = (live_price - float(c5["ema_21"])) / float(c5["ema_21"])
-    if direction == "LONG" and ema21_dist_pct > 0.0060:
-        return {"symbol": symbol, "passed": False, "reason": f"Overextended spike (+{ema21_dist_pct*100:.2f}%)", "score": 0.0}
-    if direction == "SHORT" and ema21_dist_pct < -0.0060:
-        return {"symbol": symbol, "passed": False, "reason": f"Overextended drop ({ema21_dist_pct*100:.2f}%)", "score": 0.0}
+    if direction == "LONG" and ema21_dist_pct > 0.0065:
+        return {"symbol": symbol, "passed": False, "reason": f"Overextended spike (+{ema21_dist_pct*100:.2f}%)", "score": 0.0, "pattern": "—"}
+    if direction == "SHORT" and ema21_dist_pct < -0.0065:
+        return {"symbol": symbol, "passed": False, "reason": f"Overextended drop ({ema21_dist_pct*100:.2f}%)", "score": 0.0, "pattern": "—"}
+
+    # Layer 5: 4 Fast Scalping Candlestick Pattern Confirmation (5m + 15m)
+    pats_5m = [f"5m {p}" for p in detect_scalp_patterns(df_5m, direction)]
+    pats_15m = [f"15m {p}" for p in detect_scalp_patterns(df_15m, direction)]
+    matched_patterns = pats_5m + pats_15m
+
+    if not matched_patterns:
+        return {
+            "symbol": symbol,
+            "passed": False,
+            "direction": direction,
+            "reason": "Waiting for candle trigger (Engulf/Hammer/Star/Flag)",
+            "score": 0.0,
+            "pattern": "None",
+        }
+
+    pattern_label = " + ".join(matched_patterns[:2])
+
+    # Layer 6: Trend Strength, RVOL & Derivatives Flow
     adx_5m = float(c5["adx"])
     adx_15m = float(c15["adx"])
     rsi_5m = float(c5["rsi"])
@@ -421,34 +570,35 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     taker_buy_ratio = float(c5["taker_buy_ratio"])
 
     if adx_5m < 23.0 or adx_15m < 21.0:
-        return {"symbol": symbol, "passed": False, "reason": f"Weak trend ADX ({adx_5m:.1f}/{adx_15m:.1f})", "score": 0.0}
+        return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Weak trend ADX ({adx_5m:.1f}/{adx_15m:.1f})", "score": 0.0, "pattern": pattern_label}
 
     if rvol < 1.20:
-        return {"symbol": symbol, "passed": False, "reason": f"Low RVOL ({rvol:.2f}x)", "score": 0.0}
+        return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Low RVOL ({rvol:.2f}x)", "score": 0.0, "pattern": pattern_label}
 
     if direction == "LONG":
         if rsi_5m > 68.0:
-            return {"symbol": symbol, "passed": False, "reason": f"Overbought RSI ({rsi_5m:.1f})", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Overbought RSI ({rsi_5m:.1f})", "score": 0.0, "pattern": pattern_label}
         if taker_buy_ratio < 0.54:
-            return {"symbol": symbol, "passed": False, "reason": f"Weak taker buying ({taker_buy_ratio*100:.1f}%)", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Weak taker buying ({taker_buy_ratio*100:.1f}%)", "score": 0.0, "pattern": pattern_label}
         if oi_delta < -0.10:
-            return {"symbol": symbol, "passed": False, "reason": f"OI dropping ({oi_delta:.2f}%)", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"OI dropping ({oi_delta:.2f}%)", "score": 0.0, "pattern": pattern_label}
         if funding > 0.04:
-            return {"symbol": symbol, "passed": False, "reason": f"Overheated funding ({funding:.3f}%)", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Overheated funding ({funding:.3f}%)", "score": 0.0, "pattern": pattern_label}
         if top_ls < 0.85:
-            return {"symbol": symbol, "passed": False, "reason": f"Top traders heavily short ({top_ls:.2f})", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Top traders heavily short ({top_ls:.2f})", "score": 0.0, "pattern": pattern_label}
     else:
         if rsi_5m < 32.0:
-            return {"symbol": symbol, "passed": False, "reason": f"Oversold RSI ({rsi_5m:.1f})", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Oversold RSI ({rsi_5m:.1f})", "score": 0.0, "pattern": pattern_label}
         if taker_buy_ratio > 0.46:
-            return {"symbol": symbol, "passed": False, "reason": f"Weak taker selling ({(1-taker_buy_ratio)*100:.1f}%)", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Weak taker selling ({(1-taker_buy_ratio)*100:.1f}%)", "score": 0.0, "pattern": pattern_label}
         if oi_delta < -0.10:
-            return {"symbol": symbol, "passed": False, "reason": f"OI dropping ({oi_delta:.2f}%)", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"OI dropping ({oi_delta:.2f}%)", "score": 0.0, "pattern": pattern_label}
         if funding < -0.04:
-            return {"symbol": symbol, "passed": False, "reason": f"Extreme negative funding ({funding:.3f}%)", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Extreme negative funding ({funding:.3f}%)", "score": 0.0, "pattern": pattern_label}
         if top_ls > 1.25:
-            return {"symbol": symbol, "passed": False, "reason": f"Top traders heavily long ({top_ls:.2f})", "score": 0.0}
+            return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Top traders heavily long ({top_ls:.2f})", "score": 0.0, "pattern": pattern_label}
 
+    # Layer 7: Dynamic SL/TP & MA99 / 1H Structural Wall Clearance
     atr_5m = float(c5["atr"])
     atr_15m = float(c15["atr"])
 
@@ -479,7 +629,7 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
         raw_sl_pct = max(struct_sl_dist, atr_sl_dist) / live_price
 
     if raw_sl_pct > MAX_SL_PCT:
-        return {"symbol": symbol, "passed": False, "reason": f"SL too wide for 30x ({raw_sl_pct*100:.2f}%)", "score": 0.0}
+        return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"SL too wide for 30x ({raw_sl_pct*100:.2f}%)", "score": 0.0, "pattern": pattern_label}
 
     sl_pct = max(raw_sl_pct, MIN_SL_PCT)
     base_rr = 1.55 * momentum_factor
@@ -511,7 +661,7 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
 
     rr_ratio = tp_pct / sl_pct
     if rr_ratio < MIN_RR_RATIO:
-        return {"symbol": symbol, "passed": False, "reason": f"Blocked by MA99/1H wall (R:R {rr_ratio:.2f})", "score": 0.0}
+        return {"symbol": symbol, "passed": False, "direction": direction, "reason": f"Blocked by MA99/1H wall (R:R {rr_ratio:.2f})", "score": 0.0, "pattern": pattern_label}
 
     if direction == "LONG":
         sl_price = live_price * (1.0 - sl_pct)
@@ -524,14 +674,18 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
     est_bars = max(int(round((tp_pct / atr_5m_pct) * 1.4)), 2)
     est_minutes = min(est_bars * 5, 180)
 
+    # Layer 8: Composite Score + Candlestick Confluence Bonus
     flow_edge = abs(taker_buy_ratio - 0.50) * 200.0
     book_bonus = 5.0 if (direction == "LONG" and book_ratio > 1.1) or (direction == "SHORT" and book_ratio < 0.9) else 0.0
+    candle_bonus = 14.0 if len(matched_patterns) >= 2 else 8.0
+
     score = (
-        min(adx_5m, 45.0) * 0.85
-        + min(rvol, 3.0) * 12.0
-        + min(flow_edge, 30.0)
-        + max(min(oi_delta * 10.0, 12.0), 0.0)
+        min(adx_5m, 45.0) * 0.80
+        + min(rvol, 3.0) * 11.0
+        + min(flow_edge, 28.0)
+        + max(min(oi_delta * 10.0, 10.0), 0.0)
         + book_bonus
+        + candle_bonus
     )
 
     move_tier = "HIGH EXPANSION" if momentum_factor >= 1.32 else ("STRONG MOVE" if momentum_factor >= 1.16 else "STANDARD SCALP")
@@ -540,6 +694,7 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
         "symbol": symbol,
         "passed": True,
         "direction": direction,
+        "pattern": pattern_label,
         "move_tier": move_tier,
         "entry": live_price,
         "sl": sl_price,
@@ -559,7 +714,7 @@ def evaluate_coin(bundle: dict, margin: float = DEFAULT_MARGIN, leverage: int = 
         "oi_delta": oi_delta,
         "funding": funding,
         "score": round(score, 1),
-        "reason": f"PASSED ({move_tier})",
+        "reason": f"PASSED [{pattern_label}]",
     }
 
 # ==========================================================
