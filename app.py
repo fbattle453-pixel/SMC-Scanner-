@@ -1,9 +1,8 @@
 # ==============================================================================
 # APP.PY — PART 1 OF 2
-# 1H-4H SWING SCANNER DASHBOARD (CUSTOM COIN INPUT + LIVE COUNTDOWN)
+# 1H-4H SWING SCANNER DASHBOARD (NON-BLOCKING COUNTDOWN & INSTANT SIDEBAR)
 # ==============================================================================
 
-import time
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 import requests
@@ -55,18 +54,19 @@ def play_chime():
     )
 
 # Session state defaults
-if "alerted_keys" not in st.session_state:
-    st.session_state.alerted_keys = set()
-if "last_scan_df" not in st.session_state:
-    st.session_state.last_scan_df = pd.DataFrame()
-if "last_btc_regime" not in st.session_state:
-    st.session_state.last_btc_regime = {"summary": "Not scanned yet", "bias": "NEUTRAL"}
-if "last_scan_time" not in st.session_state:
-    st.session_state.last_scan_time = "Never"
-if "next_scan_dt" not in st.session_state:
-    st.session_state.next_scan_dt = None
-if "force_rescan" not in st.session_state:
-    st.session_state.force_rescan = False
+defaults = {
+    "alerted_keys": set(),
+    "last_scan_df": pd.DataFrame(),
+    "last_btc_regime": {"summary": "Not scanned yet", "bias": "NEUTRAL"},
+    "last_scan_time": "Never",
+    "next_scan_dt": None,
+    "force_rescan": False,
+    "last_scanned_coins": [],
+    "last_min_score": 75,
+}
+for k, v in defaults.items():
+    if k not in st.session_state:
+        st.session_state[k] = v
 
 # ==============================================================================
 # SIDEBAR CONFIGURATION
@@ -81,13 +81,12 @@ with st.sidebar:
     )
 
     custom_coins_raw = st.text_input(
-        "➕ Add Custom Coins (comma-separated)",
+        "➕ Add Custom Coins (press Enter to scan)",
         value="",
         placeholder="e.g. LINK, TONUSDT, AAVE",
-        help="Type symbols like LINK or LINKUSDT separated by commas. 'USDT' is added automatically if omitted.",
+        help="Type symbols like LINK or LINKUSDT separated by commas and press Enter.",
     )
 
-    # Parse & normalize custom coins
     custom_list = []
     if custom_coins_raw.strip():
         for raw_item in custom_coins_raw.split(","):
@@ -153,7 +152,7 @@ with st.sidebar:
         st.info("Alert memory cleared.")
 # ==============================================================================
 # APP.PY — PART 2 OF 2
-# LIVE SCANNER STATUS & COUNTDOWN, ACTIVE SIGNAL CARDS & DYNAMIC COIN MATRIX
+# NON-BLOCKING FRAGMENT COUNTDOWN, INSTANT RE-SCAN ON INPUT & MARKET MATRIX
 # ==============================================================================
 
 def fmt_price(val: float) -> str:
@@ -187,6 +186,8 @@ def trigger_scan(status_box=None):
     st.session_state.last_btc_regime = btc_info
     st.session_state.last_scan_time = now_pkt.strftime("%I:%M:%S %p PKT")
     st.session_state.next_scan_dt = now_pkt + timedelta(minutes=5)
+    st.session_state.last_scanned_coins = list(selected_coins)
+    st.session_state.last_min_score = int(min_score)
 
     if not df_res.empty:
         active_df = df_res[df_res["status"] == "ACTIVE SIGNAL"]
@@ -237,13 +238,47 @@ with col_btn:
 with col_status:
     status_placeholder = st.empty()
 
-if scan_clicked or st.session_state.force_rescan or (st.session_state.last_scan_df.empty and selected_coins):
+# Automatically trigger a scan on first load, button click, 5-min timer, or sidebar change
+coins_changed = selected_coins != st.session_state.last_scanned_coins
+score_changed = int(min_score) != int(st.session_state.last_min_score)
+
+if (
+    scan_clicked
+    or st.session_state.force_rescan
+    or coins_changed
+    or score_changed
+    or (st.session_state.last_scan_df.empty and selected_coins)
+):
     st.session_state.force_rescan = False
     trigger_scan(status_placeholder)
 
 btc_reg = st.session_state.last_btc_regime
 with col_btc:
     st.info(f"**Macro Guard:** {btc_reg.get('summary', 'Ready')}")
+
+@st.fragment(run_every=1 if auto_refresh else None)
+def render_live_timer():
+    if not auto_refresh:
+        st.error(f"⏸️ **AUTO-SCAN PAUSED** | Last Scan: `{st.session_state.last_scan_time}`")
+        return
+
+    if st.session_state.next_scan_dt is None:
+        st.session_state.next_scan_dt = get_pkt_now() + timedelta(minutes=5)
+
+    remaining = int((st.session_state.next_scan_dt - get_pkt_now()).total_seconds())
+    if remaining <= 0:
+        st.session_state.force_rescan = True
+        st.warning("🔄 **SCANNING NOW...** Starting scheduled 5-minute scan...")
+        st.rerun(scope="app")
+
+    mins, secs = divmod(remaining, 60)
+    next_str = st.session_state.next_scan_dt.strftime("%I:%M:%S %p PKT")
+    st.success(
+        f"⏳ **5-MIN REST:** `{mins}m {secs:02d}s` left | Last: `{st.session_state.last_scan_time}` → Next: **{next_str}**"
+    )
+
+with col_status:
+    render_live_timer()
 
 df_display = st.session_state.last_scan_df
 
@@ -297,24 +332,3 @@ if not df_display.empty:
         "est_time", "patterns", "rvol", "note"
     ]
     st.dataframe(table_df[show_cols], width="stretch", hide_index=True)
-
-# Live countdown timer during the 5-minute rest window
-if auto_refresh:
-    if st.session_state.next_scan_dt is None:
-        st.session_state.next_scan_dt = get_pkt_now() + timedelta(minutes=5)
-
-    while True:
-        now_loop = get_pkt_now()
-        remaining = int((st.session_state.next_scan_dt - now_loop).total_seconds())
-        if remaining <= 0:
-            st.session_state.force_rescan = True
-            status_placeholder.warning("🔄 **SCANNING NOW...** Starting scheduled 5-minute scan...")
-            st.rerun()
-        mins, secs = divmod(remaining, 60)
-        next_str = st.session_state.next_scan_dt.strftime("%I:%M:%S %p PKT")
-        status_placeholder.success(
-            f"⏳ **5-MIN REST:** `{mins}m {secs:02d}s` left | Last: `{st.session_state.last_scan_time}` → Next: **{next_str}**"
-        )
-        time.sleep(1)
-else:
-    status_placeholder.error(f"⏸️ **AUTO-SCAN PAUSED** | Last Scan: `{st.session_state.last_scan_time}`")
