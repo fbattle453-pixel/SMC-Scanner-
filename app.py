@@ -1,275 +1,277 @@
+# ==============================================================================
+# APP.PY — PART 1 OF 2
+# 1H-4H SWING SCANNER DASHBOARD (20X ISOLATED | 1.8% - 4.5% TARGETS)
+# ==============================================================================
+
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import datetime
+from zoneinfo import ZoneInfo
 import requests
 import pandas as pd
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
-from engine import run_six_coin_scan, SYMBOLS, DEFAULT_MARGIN, DEFAULT_LEVERAGE
 
-# ==========================================================
-# 1. PAGE CONFIG & STYLING
-# ==========================================================
+from engine import DEFAULT_SWING_COINS, run_swing_scanner
+
 st.set_page_config(
-    page_title="Pro 6-Coin 30x Scalp Scanner",
-    page_icon="⚡",
+    page_title="1H-4H Swing Scanner (20x Isolated)",
+    page_icon="📈",
     layout="wide",
-    initial_sidebar_state="expanded",
 )
 
-st.markdown("""
-<style>
-    .block-container { padding-top: 1.2rem; padding-bottom: 1.5rem; }
-    .signal-box {
-        padding: 1.1rem 1.3rem;
-        border-radius: 10px;
-        border-left: 6px solid #00c853;
-        background-color: #111827;
-        color: #f9fafb;
-        margin-bottom: 1rem;
-    }
-    .signal-box.short { border-left-color: #ff1744; }
-    .candle-pill {
-        display: inline-block;
-        padding: 0.22rem 0.65rem;
-        border-radius: 6px;
-        background-color: #1f2937;
-        border: 1px solid #374151;
-        color: #fbbf24;
-        font-weight: 600;
-        font-size: 0.90rem;
-        margin-top: 0.35rem;
-    }
-</style>
-""", unsafe_allow_html=True)
+PKT_TZ = ZoneInfo("Asia/Karachi")
 
-# ==========================================================
-# 2. PKT TIMEZONE, SESSION & WHIPSAW GUARDS
-# ==========================================================
-PKT = timezone(timedelta(hours=5))
 
 def get_pkt_now() -> datetime:
-    return datetime.now(PKT)
+    return datetime.now(PKT_TZ)
 
-def check_pkt_guards(now_pkt: datetime) -> dict:
-    minute = now_pkt.minute
-    hour = now_pkt.hour
 
-    # Hourly rollover guard (:58 to :02)
-    if minute >= 58 or minute <= 2:
-        return {
-            "blocked": True,
-            "badge": "⏳ HOURLY ROLLOVER PAUSE (:58–:02)",
-            "reason": "Hourly candle close & funding tick volatility window.",
-        }
-
-    # US-Open whipsaw guard (07:15 PM – 07:45 PM PKT / 19:15–19:45)
-    if hour == 19 and 15 <= minute <= 45:
-        return {
-            "blocked": True,
-            "badge": "🛑 US-OPEN WHIPSAW PAUSE (07:15–07:45 PM PKT)",
-            "reason": "NY equity open liquidity sweep window — pausing new 30x entries.",
-        }
-
-    # Peak vs Off-Peak label
-    if (13 <= hour <= 17) or (19 <= hour <= 23) or (hour == 0):
-        session_label = "🟢 PEAK LIQUIDITY (London / NY Overlap)"
-    else:
-        session_label = "🟡 OFF-PEAK SESSION (Selective Entries Only)"
-
-    return {"blocked": False, "badge": session_label, "reason": ""}
-
-# ==========================================================
-# 3. TELEGRAM & BROWSER CHIME HELPERS
-# ==========================================================
-def get_telegram_creds():
+def get_telegram_creds() -> tuple[str, str]:
     token = st.secrets.get("TELEGRAM_BOT_TOKEN", "") or st.secrets.get("TELEGRAM_TOKEN", "")
     chat_id = st.secrets.get("TELEGRAM_CHAT_ID", "")
     return str(token).strip(), str(chat_id).strip()
 
-def send_telegram_message(text: str) -> tuple:
+
+def send_telegram_message(text: str) -> tuple[bool, str]:
     token, chat_id = get_telegram_creds()
     if not token or not chat_id:
-        return False, "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Streamlit Secrets."
-    tg_host = "https://" + "api." + "telegram" + ".org"
-    tg_path = "/" + "bot" + token + "/sendMessage"
-    url = tg_host + tg_path
+        return False, "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in secrets."
+    url = f"https://telegram.org{token}/sendMessage"
+    payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     try:
-        resp = requests.post(
-            url,
-            json={"chat_id": chat_id, "text": text, "parse_mode": "HTML"},
-            timeout=6,
-        )
+        resp = requests.post(url, json=payload, timeout=8)
         if resp.status_code == 200:
             return True, "Sent"
-        return False, f"Telegram HTTP {resp.status_code}: {resp.text[:120]}"
-    except Exception as e:
-        return False, str(e)
+        return False, f"HTTP {resp.status_code}: {resp.text[:120]}"
+    except Exception as exc:
+        return False, str(exc)
+
 
 def play_chime():
     st.markdown(
         """
         <audio autoplay>
-            <source src="https://google.com" type="audio/ogg">
+          <source src="https://google.com" type="audio/ogg">
         </audio>
         """,
         unsafe_allow_html=True,
     )
 
-# ==========================================================
-# 4. SESSION STATE & SIDEBAR CONTROLS
-# ==========================================================
-if "last_alert_key" not in st.session_state:
-    st.session_state.last_alert_key = ""
-if "signal_history" not in st.session_state:
-    st.session_state.signal_history = []
 
+# Session state defaults
+if "alerted_keys" not in st.session_state:
+    st.session_state.alerted_keys = set()
+if "last_scan_df" not in st.session_state:
+    st.session_state.last_scan_df = pd.DataFrame()
+if "last_btc_regime" not in st.session_state:
+    st.session_state.last_btc_regime = {"summary": "Not scanned yet", "bias": "NEUTRAL"}
+if "last_scan_time" not in st.session_state:
+    st.session_state.last_scan_time = "Never"
+
+
+# ==============================================================================
+# SIDEBAR CONFIGURATION
+# ==============================================================================
 with st.sidebar:
-    st.header("⚙️ 30x Scalp Settings")
-    margin = st.selectbox("Margin per Trade ($)", [20.0, 30.0, 50.0], index=0)
-    leverage = st.selectbox("Isolated Leverage", [20, 30], index=1)
-    refresh_sec = st.selectbox("Auto-Scan Interval (sec)", [15, 20, 30, 45], index=1)
-    auto_scan = st.toggle("Enable Auto-Scanner", value=True)
+    st.header("⚙️ 1H–4H Swing Settings")
+
+    selected_coins = st.multiselect(
+        "Watchlist (12 High-Movement Coins)",
+        options=DEFAULT_SWING_COINS,
+        default=DEFAULT_SWING_COINS,
+    )
+
+    leverage = st.selectbox(
+        "Isolated Leverage",
+        options=[10, 15, 20],
+        index=2,  # Default 20x
+    )
+
+    margin_preset = st.radio(
+        "Margin per Trade (USDT)",
+        options=["$20", "$50", "Custom"],
+        horizontal=True,
+        index=0,
+    )
+    if margin_preset == "$20":
+        margin_usd = 20.0
+    elif margin_preset == "$50":
+        margin_usd = 50.0
+    else:
+        margin_usd = float(st.number_input("Custom Margin ($)", min_value=5.0, max_value=5000.0, value=25.0, step=5.0))
+
+    min_score = st.slider(
+        "Minimum Signal Score",
+        min_value=70,
+        max_value=95,
+        value=75,
+        step=1,
+        help="75 catches daily 1H+4H+1D setups; 82+ requires pattern or high-volume confirmation.",
+    )
+
+    auto_refresh = st.toggle("Auto-Scan Every 5 Minutes (24/7 Swing)", value=True)
+    enable_tg = st.toggle("Send Telegram Alerts", value=True)
     enable_sound = st.toggle("Browser Audio Chime", value=True)
-    enable_tg = st.toggle("Telegram Signal Alerts", value=True)
 
     st.divider()
-    st.subheader("📡 Telegram Status")
-    tg_token, tg_chat = get_telegram_creds()
-    if tg_token and tg_chat:
-        st.success("Telegram Secrets Loaded")
-    else:
-        st.warning("Add TELEGRAM_BOT_TOKEN & TELEGRAM_CHAT_ID in Secrets")
-
     if st.button("🔔 Send Test Telegram Alert", use_container_width=True):
         ok, msg = send_telegram_message(
-            "✅ <b>Pro 6-Coin 30x Scalp Bot</b>\n"
-            "Candlestick Pattern + 4-TF Trend + Volume scanner is online."
+            f"✅ <b>1H–4H Swing Bot Connected</b>\n"
+            f"Time (PKT): {get_pkt_now().strftime('%I:%M %p')}\n"
+            f"Mode: {leverage}x Isolated | Margin: ${margin_usd:.0f}"
         )
         if ok:
             st.success("Test alert delivered to Telegram!")
         else:
-            st.error(msg)
+            st.error(f"Telegram failed: {msg}")
 
-    st.divider()
-    st.caption(f"Tracked Pairs ({len(SYMBOLS)}): " + ", ".join(s.replace("USDT", "") for s in SYMBOLS))
+    if st.button("🔄 Reset Alert Memory", use_container_width=True):
+        st.session_state.alerted_keys = set()
+        st.info("Alert memory cleared.")
 
-if auto_scan:
-    st_autorefresh(interval=refresh_sec * 1000, key="six_coin_autorefresh")
-# ==========================================================
-# 5. MAIN DASHBOARD HEADER & GUARD STATUS
-# ==========================================================
-now_pkt = get_pkt_now()
-guard = check_pkt_guards(now_pkt)
+# ==============================================================================
+# APP.PY — PART 2 OF 2
+# DASHBOARD HEADER, ACTIVE SIGNAL CARDS, TELEGRAM ALERTS & 12-COIN MATRIX
+# ==============================================================================
 
-col_title, col_clock = st.columns([3, 1])
-with col_title:
-    st.title("⚡ 6-Coin 30x Futures Scalp Scanner")
-    st.caption("4-TF Alignment (5m/15m/1h/4h) • RVOL & Taker Flow • 5m/15m Candlestick Triggers")
-with col_clock:
-    st.metric("PKT Time", now_pkt.strftime("%I:%M:%S %p"), guard["badge"])
 
-if guard["blocked"]:
-    st.warning(f"{guard['badge']} — {guard['reason']}")
+def fmt_price(val: float) -> str:
+    if val >= 100:
+        return f"{val:.2f}"
+    if val >= 1:
+        return f"{val:.4f}"
+    if val >= 0.01:
+        return f"{val:.5f}"
+    return f"{val:.7f}"
 
-# ==========================================================
-# 6. RUN SCAN & RENDER ACTIVE SIGNAL
-# ==========================================================
-scan_data = run_six_coin_scan(margin=float(margin), leverage=int(leverage))
-btc_info = scan_data["btc_status"]
-best = scan_data["best_signal"]
-all_results = scan_data["all_results"]
 
-m1, m2, m3, m4 = st.columns(4)
-m1.metric("BTCUSDT Price", f"${btc_info['btc_price']:,.2f}")
-m2.metric("BTC 15m ADX", f"{btc_info['btc_adx']:.1f}", "Safe" if btc_info["safe"] else "Paused")
-m3.metric("Position Size", f"${margin * leverage:,.0f}", f"${margin:.0f} @ {leverage}x")
-m4.metric("Scan Speed", f"{scan_data['scan_seconds']}s", f"{len(SYMBOLS)} Pairs")
+def trigger_scan():
+    if not selected_coins:
+        st.warning("Select at least one coin in the sidebar.")
+        return
+    with st.spinner("Scanning 1H, 4H & 1D timeframes across selected coins..."):
+        df_res, btc_info = run_swing_scanner(
+            coins=selected_coins,
+            leverage=leverage,
+            margin_usd=margin_usd,
+            min_score=min_score,
+        )
+    st.session_state.last_scan_df = df_res
+    st.session_state.last_btc_regime = btc_info
+    st.session_state.last_scan_time = get_pkt_now().strftime("%Y-%m-%d %I:%M:%S %p PKT")
 
-st.divider()
+    # Dispatch Telegram alerts for newly detected active signals
+    if not df_res.empty:
+        active_df = df_res[df_res["status"] == "ACTIVE SIGNAL"]
+        new_alert_fired = False
+        hour_bucket = get_pkt_now().strftime("%Y%m%d_%H")
 
-if best and not guard["blocked"]:
-    is_short = best["direction"] == "SHORT"
-    box_cls = "signal-box short" if is_short else "signal-box"
-    dir_emoji = "🔴 SHORT" if is_short else "🟢 LONG"
+        for _, row in active_df.iterrows():
+            dedup_key = f"{row['symbol']}_{row['side']}_{row['setup']}_{hour_bucket}"
+            if dedup_key not in st.session_state.alerted_keys:
+                st.session_state.alerted_keys.add(dedup_key)
+                new_alert_fired = True
 
-    st.markdown(
-        f"""
-        <div class="{box_cls}">
-            <div style="font-size:1.35rem; font-weight:700;">
-                {dir_emoji} — {best['symbol']} &nbsp;|&nbsp; Score: {best['score']} &nbsp;({best['move_tier']})
-            </div>
-            <div class="candle-pill">🕯️ Candle Trigger: {best.get('pattern', '—')}</div>
-            <div style="margin-top:0.65rem; font-size:1.05rem;">
-                <b>Entry:</b> ${best['entry']:.5g} &nbsp;&nbsp;|&nbsp;&nbsp;
-                <b>100% TP:</b> ${best['tp']:.5g} (+{best['tp_pct']:.2f}% / +{best['tp_roe']:.1f}% ROE / +${best['tp_usd']:.2f}) &nbsp;&nbsp;|&nbsp;&nbsp;
-                <b>Stop Loss:</b> ${best['sl']:.5g} (-{best['sl_pct']:.2f}% / {best['sl_roe']:.1f}% ROE / -${abs(best['sl_usd']):.2f})
-            </div>
-            <div style="margin-top:0.4rem; font-size:0.92rem; color:#d1d5db;">
-                <b>R:R:</b> 1:{best['rr_ratio']:.2f} &nbsp;•&nbsp;
-                <b>Est. Duration:</b> ~{best['est_minutes']} min &nbsp;•&nbsp;
-                <b>5m/15m ADX:</b> {best['adx_5m']:.1f}/{best['adx_15m']:.1f} &nbsp;•&nbsp;
-                <b>RVOL:</b> {best['rvol']:.2f}x &nbsp;•&nbsp;
-                <b>Taker Flow:</b> {best['taker_pct']:.1f}%
-            </div>
-        </div>
-        """,
-        unsafe_allow_html=True,
-    )
+                if enable_tg:
+                    side_icon = "🟢 LONG" if row["side"] == "LONG" else "🔴 SHORT"
+                    tg_msg = (
+                        f"🚨 <b>1H–4H SWING SIGNAL ({leverage}x ISOLATED)</b>\n"
+                        f"<b>Pair:</b> {row['symbol']} | {side_icon}\n"
+                        f"<b>Setup:</b> [{row['setup']}] | Score: <b>{row['score']}/100</b>\n"
+                        f"<b>Patterns:</b> {row['patterns']}\n"
+                        f"━━━━━━━━━━━━━━━\n"
+                        f"<b>Entry:</b> <code>{fmt_price(row['price'])}</code>\n"
+                        f"<b>Take Profit (100%):</b> <code>{fmt_price(row['tp'])}</code> (+{row['tp_pct']}% | +${row['est_profit']})\n"
+                        f"<b>Stop Loss:</b> <code>{fmt_price(row['sl'])}</code> (-{row['sl_pct']}% | -${row['est_loss']})\n"
+                        f"<b>R:R:</b> {row['rr']}x | <b>Est. Hold:</b> {row['est_time']}\n"
+                        f"━━━━━━━━━━━━━━━\n"
+                        f"<i>{row['note']}</i>\n"
+                        f"🕒 {get_pkt_now().strftime('%I:%M %p PKT')}"
+                    )
+                    send_telegram_message(tg_msg)
 
-    # Deduplicated alert key per symbol + direction + 5m candle bucket
-    bucket_5m = now_pkt.strftime("%Y-%m-%d %H:") + f"{(now_pkt.minute // 5) * 5:02d}"
-    alert_key = f"{best['symbol']}_{best['direction']}_{bucket_5m}"
-
-    if alert_key != st.session_state.last_alert_key:
-        st.session_state.last_alert_key = alert_key
-        st.session_state.signal_history.insert(0, {
-            "Time (PKT)": now_pkt.strftime("%I:%M %p"),
-            "Pair": best["symbol"],
-            "Side": best["direction"],
-            "Candle Trigger": best.get("pattern", "—"),
-            "Entry": f"{best['entry']:.5g}",
-            "TP (100%)": f"{best['tp']:.5g} (+{best['tp_pct']:.2f}%)",
-            "SL": f"{best['sl']:.5g} (-{best['sl_pct']:.2f}%)",
-            "Score": best["score"],
-        })
-        st.session_state.signal_history = st.session_state.signal_history[:15]
-
-        if enable_sound:
+        if new_alert_fired and enable_sound:
             play_chime()
 
-        if enable_tg:
-            tg_msg = (
-                f"⚡ <b>{best['direction']} SIGNAL — {best['symbol']}</b>\n"
-                f"🕯️ <b>Candle Trigger:</b> {best.get('pattern', '—')}\n"
-                f"📊 <b>Score:</b> {best['score']} ({best['move_tier']})\n\n"
-                f"🎯 <b>Entry:</b> <code>{best['entry']:.5g}</code>\n"
-                f"✅ <b>100% TP:</b> <code>{best['tp']:.5g}</code> (+{best['tp_pct']:.2f}% | +{best['tp_roe']:.0f}% ROE | +${best['tp_usd']:.2f})\n"
-                f"🛑 <b>Stop Loss:</b> <code>{best['sl']:.5g}</code> (-{best['sl_pct']:.2f}% | {best['sl_roe']:.0f}% ROE | -${abs(best['sl_usd']):.2f})\n\n"
-                f"⏱️ <b>Est. Time:</b> ~{best['est_minutes']} min | <b>R:R:</b> 1:{best['rr_ratio']:.2f}\n"
-                f"📈 <b>ADX:</b> {best['adx_5m']:.1f}/{best['adx_15m']:.1f} | <b>RVOL:</b> {best['rvol']:.2f}x | <b>Taker:</b> {best['taker_pct']:.1f}%"
-            )
-            send_telegram_message(tg_msg)
-else:
-    st.info("🔍 Scanning all 6 pairs — waiting for 4-TF trend + volume + 5m/15m candlestick confirmation.")
 
-# ==========================================================
-# 7. LIVE 6-COIN MATRIX TABLE & RECENT SIGNAL LOG
-# ==========================================================
-st.subheader("📊 Live 6-Coin Scanner Matrix")
+# ==============================================================================
+# MAIN DASHBOARD LAYOUT
+# ==============================================================================
+pkt_now = get_pkt_now()
+st.title("📈 1H–4H Multi-Setup Swing Scanner")
+st.caption(
+    f"Mode: **{leverage}x Isolated** | Margin: **${margin_usd:.0f}** | "
+    f"Target: **1.8% – 4.5%** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
+)
 
-rows = []
-for r in all_results:
-    rows.append({
-        "Pair": r["symbol"],
-        "Status": "✅ ACTIVE" if r.get("passed") else "⏳ FILTERED",
-        "Trend": r.get("direction", "—"),
-        "Candle Trigger": r.get("pattern", "—"),
-        "Score": r.get("score", 0.0),
-        "Reason / Gate": r.get("reason", ""),
-    })
+col_btn, col_btc, col_time = st.columns([1.2, 2.2, 1.6])
+with col_btn:
+    if st.button("🔍 Scan Now", type="primary", use_container_width=True):
+        trigger_scan()
 
-st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+if st.session_state.last_scan_df.empty and selected_coins:
+    trigger_scan()
 
-if st.session_state.signal_history:
-    st.subheader("📜 Session Signal Log")
-    st.dataframe(pd.DataFrame(st.session_state.signal_history), use_container_width=True, hide_index=True)
+btc_reg = st.session_state.last_btc_regime
+with col_btc:
+    st.info(f"**Macro Guard:** {btc_reg.get('summary', 'Ready')}")
+with col_time:
+    st.write(f"**Last Scan:** {st.session_state.last_scan_time}")
+
+df_display = st.session_state.last_scan_df
+
+if not df_display.empty:
+    active_signals = df_display[df_display["status"] == "ACTIVE SIGNAL"]
+
+    st.subheader(f"🔥 Active Swing Signals ({len(active_signals)})")
+    if active_signals.empty:
+        st.info("No coins meet the 1H–4H swing criteria right now. Watching Pullbacks, Break-Retests, Squeezes, Sweeps & Reversals...")
+    else:
+        for _, sig in active_signals.iterrows():
+            border_color = "#16a34a" if sig["side"] == "LONG" else "#dc2626"
+            side_badge = "🟢 LONG" if sig["side"] == "LONG" else "🔴 SHORT"
+            with st.container(border=True):
+                c1, c2, c3, c4 = st.columns([1.4, 1.4, 1.4, 1.8])
+                with c1:
+                    st.markdown(f"### {sig['symbol']} — {side_badge}")
+                    st.markdown(f"**Setup:** `{sig['setup']}` | **Score:** `{sig['score']}/100`")
+                    st.caption(f"Patterns: {sig['patterns']}")
+                with c2:
+                    st.metric("Entry Price", fmt_price(sig["price"]))
+                    st.caption(f"1H RVOL: {sig['rvol']}x | 1H OI: {sig['oi_delta']:+.2f}%")
+                with c3:
+                    st.metric(
+                        f"Take Profit (+{sig['tp_pct']}%)",
+                        fmt_price(sig["tp"]),
+                        delta=f"+${sig['est_profit']} ({leverage}x)",
+                    )
+                    st.caption(f"Est. Hold: {sig['est_time']} | R:R {sig['rr']}x")
+                with c4:
+                    st.metric(
+                        f"Stop Loss (-{sig['sl_pct']}%)",
+                        fmt_price(sig["sl"]),
+                        delta=f"-${sig['est_loss']} Max Risk",
+                        delta_color="inverse",
+                    )
+                    st.caption(sig["note"])
+
+    st.divider()
+    st.subheader("📊 Full 12-Coin 1H–4H Market Matrix")
+
+    table_df = df_display.copy()
+    table_df["price"] = table_df["price"].apply(lambda x: fmt_price(x) if x > 0 else "-")
+    table_df["tp"] = table_df["tp"].apply(lambda x: fmt_price(x) if x > 0 else "-")
+    table_df["sl"] = table_df["sl"].apply(lambda x: fmt_price(x) if x > 0 else "-")
+    table_df["tp_pct"] = table_df["tp_pct"].apply(lambda x: f"+{x:.2f}%" if x > 0 else "-")
+    table_df["sl_pct"] = table_df["sl_pct"].apply(lambda x: f"-{x:.2f}%" if x > 0 else "-")
+
+    show_cols = [
+        "symbol", "status", "side", "setup", "score",
+        "price", "tp", "tp_pct", "sl", "sl_pct", "rr",
+        "est_time", "patterns", "rvol", "note"
+    ]
+    st.dataframe(table_df[show_cols], use_container_width=True, hide_index=True)
+
+# 5-minute auto-refresh loop for 1H-4H swing scanning
+if auto_refresh:
+    time.sleep(300)
+    st.rerun()
