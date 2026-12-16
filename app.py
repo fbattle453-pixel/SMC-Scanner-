@@ -19,23 +19,21 @@ st.set_page_config(
 )
 
 PKT_TZ = ZoneInfo("Asia/Karachi")
-
+TG_API_HOST = "https://" + "api.telegram.org"
 
 def get_pkt_now() -> datetime:
     return datetime.now(PKT_TZ)
-
 
 def get_telegram_creds() -> tuple[str, str]:
     token = st.secrets.get("TELEGRAM_BOT_TOKEN", "") or st.secrets.get("TELEGRAM_TOKEN", "")
     chat_id = st.secrets.get("TELEGRAM_CHAT_ID", "")
     return str(token).strip(), str(chat_id).strip()
 
-
 def send_telegram_message(text: str) -> tuple[bool, str]:
     token, chat_id = get_telegram_creds()
     if not token or not chat_id:
         return False, "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in secrets."
-    url = f"https://telegram.org{token}/sendMessage"
+    url = f"{TG_API_HOST}/bot{token}/sendMessage"
     payload = {"chat_id": chat_id, "text": text, "parse_mode": "HTML"}
     try:
         resp = requests.post(url, json=payload, timeout=8)
@@ -45,17 +43,16 @@ def send_telegram_message(text: str) -> tuple[bool, str]:
     except Exception as exc:
         return False, str(exc)
 
-
 def play_chime():
+    sound_url = "https://" + "https://google.com"
     st.markdown(
-        """
+        f"""
         <audio autoplay>
-          <source src="https://google.com" type="audio/ogg">
+          <source src="{sound_url}" type="audio/ogg">
         </audio>
         """,
         unsafe_allow_html=True,
     )
-
 
 # Session state defaults
 if "alerted_keys" not in st.session_state:
@@ -66,7 +63,6 @@ if "last_btc_regime" not in st.session_state:
     st.session_state.last_btc_regime = {"summary": "Not scanned yet", "bias": "NEUTRAL"}
 if "last_scan_time" not in st.session_state:
     st.session_state.last_scan_time = "Never"
-
 
 # ==============================================================================
 # SIDEBAR CONFIGURATION
@@ -83,7 +79,7 @@ with st.sidebar:
     leverage = st.selectbox(
         "Isolated Leverage",
         options=[10, 15, 20],
-        index=2,  # Default 20x
+        index=2,
     )
 
     margin_preset = st.radio(
@@ -97,7 +93,9 @@ with st.sidebar:
     elif margin_preset == "$50":
         margin_usd = 50.0
     else:
-        margin_usd = float(st.number_input("Custom Margin ($)", min_value=5.0, max_value=5000.0, value=25.0, step=5.0))
+        margin_usd = float(
+            st.number_input("Custom Margin ($)", min_value=5.0, max_value=5000.0, value=25.0, step=5.0)
+        )
 
     min_score = st.slider(
         "Minimum Signal Score",
@@ -113,7 +111,7 @@ with st.sidebar:
     enable_sound = st.toggle("Browser Audio Chime", value=True)
 
     st.divider()
-    if st.button("🔔 Send Test Telegram Alert", use_container_width=True):
+    if st.button("🔔 Send Test Telegram Alert", width="stretch"):
         ok, msg = send_telegram_message(
             f"✅ <b>1H–4H Swing Bot Connected</b>\n"
             f"Time (PKT): {get_pkt_now().strftime('%I:%M %p')}\n"
@@ -124,15 +122,13 @@ with st.sidebar:
         else:
             st.error(f"Telegram failed: {msg}")
 
-    if st.button("🔄 Reset Alert Memory", use_container_width=True):
+    if st.button("🔄 Reset Alert Memory", width="stretch"):
         st.session_state.alerted_keys = set()
         st.info("Alert memory cleared.")
-
 # ==============================================================================
 # APP.PY — PART 2 OF 2
 # DASHBOARD HEADER, ACTIVE SIGNAL CARDS, TELEGRAM ALERTS & 12-COIN MATRIX
 # ==============================================================================
-
 
 def fmt_price(val: float) -> str:
     if val >= 100:
@@ -142,7 +138,6 @@ def fmt_price(val: float) -> str:
     if val >= 0.01:
         return f"{val:.5f}"
     return f"{val:.7f}"
-
 
 def trigger_scan():
     if not selected_coins:
@@ -159,7 +154,6 @@ def trigger_scan():
     st.session_state.last_btc_regime = btc_info
     st.session_state.last_scan_time = get_pkt_now().strftime("%Y-%m-%d %I:%M:%S %p PKT")
 
-    # Dispatch Telegram alerts for newly detected active signals
     if not df_res.empty:
         active_df = df_res[df_res["status"] == "ACTIVE SIGNAL"]
         new_alert_fired = False
@@ -192,7 +186,6 @@ def trigger_scan():
         if new_alert_fired and enable_sound:
             play_chime()
 
-
 # ==============================================================================
 # MAIN DASHBOARD LAYOUT
 # ==============================================================================
@@ -205,7 +198,7 @@ st.caption(
 
 col_btn, col_btc, col_time = st.columns([1.2, 2.2, 1.6])
 with col_btn:
-    if st.button("🔍 Scan Now", type="primary", use_container_width=True):
+    if st.button("🔍 Scan Now", type="primary", width="stretch"):
         trigger_scan()
 
 if st.session_state.last_scan_df.empty and selected_coins:
@@ -227,7 +220,6 @@ if not df_display.empty:
         st.info("No coins meet the 1H–4H swing criteria right now. Watching Pullbacks, Break-Retests, Squeezes, Sweeps & Reversals...")
     else:
         for _, sig in active_signals.iterrows():
-            border_color = "#16a34a" if sig["side"] == "LONG" else "#dc2626"
             side_badge = "🟢 LONG" if sig["side"] == "LONG" else "🔴 SHORT"
             with st.container(border=True):
                 c1, c2, c3, c4 = st.columns([1.4, 1.4, 1.4, 1.8])
@@ -269,9 +261,8 @@ if not df_display.empty:
         "price", "tp", "tp_pct", "sl", "sl_pct", "rr",
         "est_time", "patterns", "rvol", "note"
     ]
-    st.dataframe(table_df[show_cols], use_container_width=True, hide_index=True)
+    st.dataframe(table_df[show_cols], width="stretch", hide_index=True)
 
-# 5-minute auto-refresh loop for 1H-4H swing scanning
 if auto_refresh:
     time.sleep(300)
     st.rerun()
