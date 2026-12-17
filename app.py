@@ -152,9 +152,13 @@ with st.sidebar:
         st.info("Alert memory cleared.")
 # ==============================================================================
 # ==============================================================================
-# APP.PY — PART 2 OF 2
-# NON-BLOCKING FRAGMENT COUNTDOWN, CLEAN STATUS TRANSITION & DYNAMIC MATRIX
 # ==============================================================================
+# APP.PY — PART 2 OF 2
+# CONTINUOUS HUNTING WHEN 0 SIGNALS | 5-MIN REST ONLY AFTER SIGNAL CAUGHT
+# ==============================================================================
+
+HUNT_INTERVAL_SEC = 15       # Fast continuous scan interval when 0 signals
+SIGNAL_REST_MINUTES = 5      # 5-minute cooldown rest after catching a signal
 
 def fmt_price(val: float) -> str:
     if val >= 100:
@@ -186,15 +190,23 @@ def trigger_scan(status_box=None):
     st.session_state.last_scan_df = df_res
     st.session_state.last_btc_regime = btc_info
     st.session_state.last_scan_time = now_pkt.strftime("%I:%M:%S %p PKT")
-    st.session_state.next_scan_dt = now_pkt + timedelta(minutes=5)
     st.session_state.last_scanned_coins = list(selected_coins)
     st.session_state.last_min_score = int(min_score)
+
+    active_df = df_res[df_res["status"] == "ACTIVE SIGNAL"] if not df_res.empty else pd.DataFrame()
+    has_signal = not active_df.empty
+    st.session_state.has_active_signal = has_signal
+
+    # Rest 5 minutes ONLY if a signal was caught; otherwise keep hunting every 15s
+    if has_signal:
+        st.session_state.next_scan_dt = now_pkt + timedelta(minutes=SIGNAL_REST_MINUTES)
+    else:
+        st.session_state.next_scan_dt = now_pkt + timedelta(seconds=HUNT_INTERVAL_SEC)
 
     if status_box is not None:
         status_box.empty()
 
-    if not df_res.empty:
-        active_df = df_res[df_res["status"] == "ACTIVE SIGNAL"]
+    if has_signal:
         new_alert_fired = False
         hour_bucket = now_pkt.strftime("%Y%m%d_%H")
 
@@ -235,14 +247,13 @@ st.caption(
     f"Target: **Dynamic Data-Driven (~1H)** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
 )
 
-col_btn, col_btc, col_status = st.columns([1.0, 1.8, 2.2])
+col_btn, col_btc, col_status = st.columns([1.1, 1.5, 2.2])
 with col_btn:
     scan_clicked = st.button("🔍 Scan Now", type="primary", width="stretch")
 
 with col_status:
     status_placeholder = st.empty()
 
-# Automatically trigger a scan on first load, button click, 5-min timer, or sidebar change
 coins_changed = selected_coins != st.session_state.last_scanned_coins
 score_changed = int(min_score) != int(st.session_state.last_min_score)
 
@@ -267,19 +278,25 @@ def render_live_timer():
         return
 
     if st.session_state.next_scan_dt is None:
-        st.session_state.next_scan_dt = get_pkt_now() + timedelta(minutes=5)
+        st.session_state.next_scan_dt = get_pkt_now() + timedelta(seconds=HUNT_INTERVAL_SEC)
 
     remaining = int((st.session_state.next_scan_dt - get_pkt_now()).total_seconds())
     if remaining <= 0:
         st.session_state.force_rescan = True
-        st.warning("🔄 **SCANNING NOW...** Starting scheduled 5-minute scan...")
+        st.warning("🔄 **SCANNING NOW...** Fetching fresh market data...")
         st.rerun(scope="app")
 
     mins, secs = divmod(remaining, 60)
     next_str = st.session_state.next_scan_dt.strftime("%I:%M:%S %p PKT")
-    st.success(
-        f"⏳ **5-MIN REST:** `{mins}m {secs:02d}s` left | Last: `{st.session_state.last_scan_time}` → Next: **{next_str}**"
-    )
+
+    if st.session_state.get("has_active_signal", False):
+        st.success(
+            f"✅ **SIGNAL CAUGHT — 5-MIN REST:** `{mins}m {secs:02d}s` left | Last: `{st.session_state.last_scan_time}` → Next: **{next_str}**"
+        )
+    else:
+        st.info(
+            f"🔎 **HUNTING (0 Signals):** Next scan in `{secs}s` | Last: `{st.session_state.last_scan_time}` → Next: **{next_str}**"
+        )
 
 with col_status:
     render_live_timer()
@@ -291,12 +308,12 @@ if not df_display.empty:
 
     st.subheader(f"🔥 Active Swing Signals ({len(active_signals)})")
     if active_signals.empty:
-        st.info("No coins meet the 1H–4H swing criteria right now. Watching Pullbacks, Break-Retests, Squeezes, Sweeps & Reversals...")
+        st.info("No coins meet the 1H–4H swing criteria right now. Continuously hunting Pullbacks, Break-Retests, Squeezes, Sweeps & Reversals...")
     else:
         for _, sig in active_signals.iterrows():
             side_badge = "🟢 LONG" if sig["side"] == "LONG" else "🔴 SHORT"
             with st.container(border=True):
-                c1, c2, c3, c4 = st.columns([1.4, 1.4, 1.4, 1.8])
+                c1, c2, c3, c4 = st.columns([1.3, 1.0, 1.2, 1.2])
                 with c1:
                     st.markdown(f"### {sig['symbol']} — {side_badge}")
                     st.markdown(f"**Setup:** `{sig['setup']}` | **Score:** `{sig['score']}/100`")
