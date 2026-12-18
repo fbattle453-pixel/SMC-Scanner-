@@ -1,3 +1,5 @@
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Dict, List, Optional, Tuple, Any
 
@@ -8,11 +10,73 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 BINANCE_FAPI_BASE = "https://binance.com"
+PKT_TZ = ZoneInfo("Asia/Karachi")
 
 DEFAULT_SWING_COINS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT",
     "ADAUSDT", "AVAXUSDT", "SUIUSDT", "LINKUSDT", "LTCUSDT", "DOTUSDT",
 ]
+
+# Favorable High-Trust PKT Trading Windows (start_hour, start_min, end_hour, end_min, label)
+FAVORABLE_PKT_WINDOWS = [
+    (14, 5, 15, 15, "Afternoon Window (02:05 PM – 03:15 PM PKT | Post-London Open)"),
+    (20, 5, 21, 30, "Primary US Window (08:05 PM – 09:30 PM PKT | Post-US Open)"),
+]
+
+
+def get_pkt_window_status(now_pkt: Optional[datetime] = None) -> Dict[str, Any]:
+    """
+    Checks if current PKT time is inside a high-trust window and outside the :58-:04 candle rollover.
+    """
+    dt = now_pkt or datetime.now(PKT_TZ)
+    minute = dt.minute
+    mins_since_midnight = dt.hour * 60 + minute
+
+    # 1. Hourly candle-close rollover guard (:58 to :04)
+    if minute >= 58 or minute <= 4:
+        wait_mins = (60 - minute + 5) if minute >= 58 else (5 - minute)
+        return {
+            "is_favorable": False,
+            "is_rollover": True,
+            "status_label": "CANDLE ROLLOVER PAUSE (:58–:04)",
+            "message": f"1H/4H candle closing & Binance OI/Volume settling. Resumes at :05 (~{wait_mins}m).",
+            "windows_text": "02:05 PM – 03:15 PM PKT  |  08:05 PM – 09:30 PM PKT (Pauses :58–:04 hourly)",
+        }
+
+    # 2. Check favorable PKT windows
+    for sh, sm, eh, em, label in FAVORABLE_PKT_WINDOWS:
+        start_m = sh * 60 + sm
+        end_m = eh * 60 + em
+        if start_m <= mins_since_midnight <= end_m:
+            mins_left = end_m - mins_since_midnight
+            return {
+                "is_favorable": True,
+                "is_rollover": False,
+                "status_label": "HIGH-TRUST WINDOW ACTIVE",
+                "message": f"{label} — {mins_left}m remaining in optimal low-slippage window.",
+                "windows_text": "02:05 PM – 03:15 PM PKT  |  08:05 PM – 09:30 PM PKT (Pauses :58–:04 hourly)",
+            }
+
+    # 3. Outside favorable windows -> compute next window
+    upcoming = []
+    for sh, sm, eh, em, label in FAVORABLE_PKT_WINDOWS:
+        start_m = sh * 60 + sm
+        diff = start_m - mins_since_midnight
+        if diff < 0:
+            diff += 24 * 60
+        upcoming.append((diff, f"{sh % 12 or 12:02d}:{sm:02d} {'PM' if sh >= 12 else 'AM'} PKT"))
+    upcoming.sort(key=lambda x: x[0])
+    next_diff, next_str = upcoming[0]
+    hrs, rem_m = divmod(next_diff, 60)
+
+    return {
+        "is_favorable": False,
+        "is_rollover": False,
+        "status_label": "AVOIDANCE / LOW-TRUST ZONE",
+        "message": f"Outside high-trust PKT windows (skips fakeouts & thin liquidity). Next window: {next_str} (in {hrs}h {rem_m}m).",
+        "windows_text": "02:05 PM – 03:15 PM PKT  |  08:05 PM – 09:30 PM PKT (Pauses :58–:04 hourly)",
+    }
+
 
 def make_session() -> requests.Session:
     session = requests.Session()
@@ -24,7 +88,7 @@ def make_session() -> requests.Session:
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=32, pool_maxsize=32)
     session.mount("https://", adapter)
-    session.headers.update({"User-Agent": "Mozilla/5.0 SwingScanner/2.0"})
+    session.headers.update({"User-Agent": "Mozilla/5.0 SwingScanner/2.1"})
     return session
 def fetch_klines(session: requests.Session, symbol: str, interval: str, limit: int = 220) -> pd.DataFrame:
     params = {"symbol": symbol, "interval": interval, "limit": limit}
@@ -44,6 +108,7 @@ def fetch_klines(session: requests.Session, symbol: str, interval: str, limit: i
     df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
     return df
 
+
 def fetch_mark_and_funding(session: requests.Session, symbol: str) -> Dict[str, float]:
     try:
         r = session.get(f"{BINANCE_FAPI_BASE}/fapi/v1/premiumIndex", params={"symbol": symbol}, timeout=6)
@@ -55,6 +120,7 @@ def fetch_mark_and_funding(session: requests.Session, symbol: str) -> Dict[str, 
         }
     except Exception:
         return {"mark_price": 0.0, "funding_rate": 0.0}
+
 
 def fetch_oi_change_1h(session: requests.Session, symbol: str) -> float:
     try:
@@ -74,6 +140,7 @@ def fetch_oi_change_1h(session: requests.Session, symbol: str) -> float:
         pass
     return 0.0
 
+
 def fetch_taker_buy_ratio_1h(session: requests.Session, symbol: str) -> float:
     try:
         r = session.get(
@@ -90,6 +157,7 @@ def fetch_taker_buy_ratio_1h(session: requests.Session, symbol: str) -> float:
     except Exception:
         pass
     return 0.5
+
 
 def fetch_orderbook_imbalance(session: requests.Session, symbol: str) -> float:
     try:
@@ -147,6 +215,7 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["vwap"] = (tp * vol).rolling(24).sum() / vol.rolling(24).sum().replace(0, np.nan)
     return df
 
+
 def trend_state(df: pd.DataFrame, idx: int = -2) -> Dict[str, Any]:
     if len(df) < 55:
         return {"trend": "NEUTRAL", "adx": 0.0, "close": 0.0}
@@ -163,9 +232,11 @@ def trend_state(df: pd.DataFrame, idx: int = -2) -> Dict[str, Any]:
         tr = "NEUTRAL"
     return {"trend": tr, "adx": adx, "close": c}
 
+
 def swing_levels(df: pd.DataFrame, lookback: int = 24) -> Tuple[float, float]:
     sub = df.iloc[-lookback:]
     return float(sub["high"].max()), float(sub["low"].min())
+
 
 def _scan_tf_patterns(df: pd.DataFrame, tf_label: str) -> List[Dict[str, Any]]:
     found: List[Dict[str, Any]] = []
@@ -220,6 +291,7 @@ def _scan_tf_patterns(df: pd.DataFrame, tf_label: str) -> List[Dict[str, Any]]:
 
     return found
 
+
 def detect_candlestick_patterns(df_1h: pd.DataFrame, df_4h: pd.DataFrame) -> List[Dict[str, Any]]:
     return _scan_tf_patterns(df_1h, "1H") + _scan_tf_patterns(df_4h, "4H")
 def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.DataFrame) -> Dict[str, Any]:
@@ -248,6 +320,7 @@ def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.Da
     death_cross_4h = float(c4h["ema9"]) < float(c4h["ema21"]) < float(c4h["ema50"]) and float(c4h_live["close"]) < float(c4h_live["open"])
 
     sh4, sl4 = swing_levels(df_4h.iloc[:-2], lookback=24)
+    sh1_12, sl1_12 = swing_levels(df_1h.iloc[:-1], lookback=12)
     rng = max(high - low, 1e-12)
     upper_wick, lower_wick = high - max(open_, close), min(open_, close) - low
     is_bull_bar, is_bear_bar = close > open_, close < open_
@@ -328,12 +401,24 @@ def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.Da
         "reason": chosen["reason"],
         "tech_score": min(75, tech_score),
         "patterns": ", ".join(aligned_patterns) if aligned_patterns else "None",
+        "patterns_list": aligned_patterns,
+        "pattern_bonus": pattern_bonus,
         "atr_pct": atr_pct,
         "rvol": rvol,
         "rsi": rsi,
+        "adx": adx,
         "trend_4h": s4h["trend"],
         "trend_1d": s1d["trend"],
+        "sh4": sh4,
+        "sl4": sl4,
+        "sh1_12": sh1_12,
+        "sl1_12": sl1_12,
+        "ema21": ema21,
+        "vwap": vwap,
+        "bb_upper": bb_upper,
+        "bb_lower": bb_lower,
     }
+
 
 def get_btc_swing_regime(session: requests.Session) -> Dict[str, Any]:
     try:
@@ -363,165 +448,315 @@ def get_btc_swing_regime(session: requests.Session) -> Dict[str, Any]:
         }
     except Exception:
         return {"bias": "NEUTRAL", "live_surge": "NONE", "summary": "BTC Neutral"}
-def _analyze_one_coin(
+def compute_dynamic_targets_and_forecast(
+    direction: str,
+    setup: str,
+    price: float,
+    details: Dict[str, Any],
+) -> Dict[str, Any]:
+    """
+    Computes setup-specific, data-driven SL, TP, and next-move price forecast
+    based on 1H ATR, 4H swing structure, EMA21, ADX, RVOL, and candlestick patterns.
+    """
+    atr_pct = max(float(details.get("atr_pct", 0.01)), 0.004)
+    adx = float(details.get("adx", 20.0))
+    rvol = float(details.get("rvol", 1.0))
+    patterns_list = details.get("patterns_list", [])
+    sh4 = float(details.get("sh4", np.nan))
+    sl4 = float(details.get("sl4", np.nan))
+    ema21 = float(details.get("ema21", price))
+    bb_upper = float(details.get("bb_upper", price * 1.02))
+    bb_lower = float(details.get("bb_lower", price * 0.98))
+
+    if setup == "BREAKOUT":
+        raw_sl = atr_pct * 1.35
+    elif setup == "PULLBACK":
+        ema_dist = abs(price - ema21) / max(price, 1e-12)
+        raw_sl = max(atr_pct * 1.25, ema_dist + atr_pct * 0.65)
+    elif setup == "LIQ-SWEEP":
+        sweep_ref = sl4 if direction == "LONG" else sh4
+        if not np.isnan(sweep_ref) and sweep_ref > 0:
+            sweep_dist = abs(price - sweep_ref) / max(price, 1e-12)
+            raw_sl = max(atr_pct * 1.15, sweep_dist + atr_pct * 0.45)
+        else:
+            raw_sl = atr_pct * 1.30
+    else:
+        raw_sl = atr_pct * 1.20
+
+    sl_pct = min(max(raw_sl, 0.0090), 0.0320)
+
+    base_rr = {
+        "BREAKOUT": 2.15,
+        "PULLBACK": 1.95,
+        "LIQ-SWEEP": 1.80,
+        "REVERSAL": 1.70,
+    }.get(setup, 1.85)
+
+    if adx >= 30.0:
+        base_rr += 0.30
+    elif adx >= 23.0:
+        base_rr += 0.15
+    elif adx < 18.0:
+        base_rr -= 0.15
+
+    if rvol >= 2.0:
+        base_rr += 0.25
+    elif rvol >= 1.5:
+        base_rr += 0.12
+
+    has_flag = any("Flag" in p for p in patterns_list)
+    has_4h = any(p.startswith("4H-") for p in patterns_list)
+    if has_flag:
+        base_rr += 0.30
+    elif has_4h:
+        base_rr += 0.20
+    elif patterns_list:
+        base_rr += 0.10
+
+    tp_pct = sl_pct * base_rr
+
+    struct_note = ""
+    if direction == "LONG" and not np.isnan(sh4) and sh4 > price * 1.008:
+        dist_sh4 = (sh4 - price) / price
+        if setup in ("PULLBACK", "LIQ-SWEEP", "REVERSAL") and 0.011 <= dist_sh4 <= sl_pct * 3.2:
+            tp_pct = (tp_pct * 0.55) + (dist_sh4 * 0.45)
+            struct_note = f"targeting 4H resistance ({sh4:.4f})"
+        elif setup == "BREAKOUT":
+            tp_pct = max(tp_pct, dist_sh4 + atr_pct * 1.1)
+            struct_note = f"expanding above 4H high ({sh4:.4f})"
+    elif direction == "SHORT" and not np.isnan(sl4) and sl4 < price * 0.992:
+        dist_sl4 = (price - sl4) / price
+        if setup in ("PULLBACK", "LIQ-SWEEP", "REVERSAL") and 0.011 <= dist_sl4 <= sl_pct * 3.2:
+            tp_pct = (tp_pct * 0.55) + (dist_sl4 * 0.45)
+            struct_note = f"targeting 4H support ({sl4:.4f})"
+        elif setup == "BREAKOUT":
+            tp_pct = max(tp_pct, dist_sl4 + atr_pct * 1.1)
+            struct_note = f"expanding below 4H low ({sl4:.4f})"
+
+    tp_pct = min(max(tp_pct, sl_pct * 1.45), 0.0750)
+    actual_rr = round(tp_pct / sl_pct, 2)
+
+    if direction == "LONG":
+        sl_price = price * (1.0 - sl_pct)
+        tp_price = price * (1.0 + tp_pct)
+        move_sign = "+"
+    else:
+        sl_price = price * (1.0 + sl_pct)
+        tp_price = price * (1.0 - tp_pct)
+        move_sign = "-"
+
+    candles_needed = max(2, min(14, int(round(tp_pct / max(atr_pct * 0.65, 0.002)))))
+    est_time = f"~{candles_needed}–{candles_needed + 3}h"
+
+    pat_str = f" backed by {' & '.join(patterns_list[:2])}" if patterns_list else ""
+    if not struct_note:
+        if direction == "LONG":
+            struct_note = f"pushing toward upper band ({bb_upper:.4f})"
+        else:
+            struct_note = f"sliding toward lower band ({bb_lower:.4f})"
+
+    forecast = (
+        f"Projected {move_sign}{tp_pct * 100:.2f}% ({direction}) move{pat_str}, "
+        f"{struct_note} (ADX {adx:.0f}, RVOL {rvol:.1f}x, {actual_rr}x R:R)."
+    )
+
+    return {
+        "sl": sl_price,
+        "tp": tp_price,
+        "sl_pct": round(sl_pct * 100, 2),
+        "tp_pct": round(tp_pct * 100, 2),
+        "rr": actual_rr,
+        "est_time": est_time,
+        "forecast": forecast,
+    }
+def analyze_single_coin(
     session: requests.Session,
     symbol: str,
     btc_info: Dict[str, Any],
-    leverage: int,
-    margin_usd: float,
-    min_score: int,
+    leverage: int = 8,
+    margin_usd: float = 100.0,
+    min_score: int = 68,
 ) -> Dict[str, Any]:
-    base_row = {
-        "symbol": symbol,
-        "status": "SCANNING",
-        "side": "-",
-        "setup": "-",
-        "score": 0,
-        "price": 0.0,
-        "tp": 0.0,
-        "tp_pct": 0.0,
-        "sl": 0.0,
-        "sl_pct": 0.0,
-        "rr": 1.85,
-        "est_time": "-",
-        "patterns": "None",
-        "rvol": 0.0,
-        "oi_delta": 0.0,
-        "est_profit": 0.0,
-        "est_loss": 0.0,
-        "note": "Waiting for clean 1H–4H trigger",
-    }
     try:
-        df_1h = fetch_klines(session, symbol, "1h", limit=220)
-        df_4h = fetch_klines(session, symbol, "4h", limit=120)
-        df_1d = fetch_klines(session, symbol, "1d", limit=100)
-        if len(df_1h) < 80 or len(df_4h) < 60:
-            base_row["note"] = "Insufficient candle history"
-            return base_row
+        df_1h = add_indicators(fetch_klines(session, symbol, "1h", limit=220))
+        df_4h = add_indicators(fetch_klines(session, symbol, "4h", limit=140))
+        df_1d = add_indicators(fetch_klines(session, symbol, "1d", limit=120))
 
-        df_1h = add_indicators(df_1h)
-        df_4h = add_indicators(df_4h)
-        if len(df_1d) >= 55:
-            df_1d = add_indicators(df_1d)
+        if df_1h.empty or len(df_1h) < 60:
+            return {"symbol": symbol, "status": "NO DATA", "score": 0}
 
         live_price = float(df_1h.iloc[-1]["close"])
-        rvol_now = float(df_1h.iloc[-2]["rvol"]) if not np.isnan(df_1h.iloc[-2]["rvol"]) else 1.0
-        base_row["price"] = live_price
-        base_row["rvol"] = round(rvol_now, 2)
+        setup_res = detect_big_move_setup(df_1h, df_4h, df_1d)
 
-        setup = detect_big_move_setup(df_1h, df_4h, df_1d)
-        if not setup.get("valid"):
-            base_row["note"] = f"4H:{trend_state(df_4h, -2)['trend']} | No setup trigger"
-            return base_row
+        if not setup_res.get("valid"):
+            c1 = df_1h.iloc[-2]
+            pats = detect_candlestick_patterns(df_1h, df_4h)
+            pat_txt = ", ".join(p["tag"] for p in pats) if pats else "None"
+            return {
+                "symbol": symbol,
+                "status": "NO SETUP",
+                "side": "-",
+                "setup": "-",
+                "patterns": pat_txt,
+                "score": 0,
+                "price": live_price,
+                "sl": 0.0,
+                "tp": 0.0,
+                "sl_pct": 0.0,
+                "tp_pct": 0.0,
+                "rr": 0.0,
+                "est_profit": 0.0,
+                "est_loss": 0.0,
+                "est_time": "-",
+                "forecast": "Waiting for closed 1H/4H structure & volume alignment.",
+                "rvol": round(float(c1["rvol"]) if not np.isnan(c1["rvol"]) else 1.0, 2),
+                "rsi": round(float(c1["rsi"]) if not np.isnan(c1["rsi"]) else 50.0, 1),
+                "adx": round(float(c1["adx"]) if not np.isnan(c1["adx"]) else 0.0, 1),
+                "note": "No clean 1H/4H setup on closed candle.",
+            }
 
-        direction, setup_type = setup["direction"], setup["setup"]
-        btc_bias, btc_surge = btc_info.get("bias", "NEUTRAL"), btc_info.get("live_surge", "NONE")
+        direction = setup_res["direction"]
+        btc_bias = btc_info.get("bias", "NEUTRAL")
+        btc_surge = btc_info.get("live_surge", "NONE")
 
-        if symbol != "BTCUSDT":
-            if direction == "SHORT" and btc_surge == "PUMP":
-                base_row["note"] = "Blocked: Live BTC 1H Pump"
-                return base_row
-            if direction == "LONG" and btc_surge == "DUMP":
-                base_row["note"] = "Blocked: Live BTC 1H Dump"
-                return base_row
-            if setup_type not in ("REVERSAL", "LIQ-SWEEP"):
-                if (direction == "LONG" and btc_bias == "BEAR") or (direction == "SHORT" and btc_bias == "BULL"):
-                    base_row["note"] = f"Blocked: Opposes BTC {btc_bias}"
-                    return base_row
+        if (direction == "LONG" and btc_surge == "DUMP") or (direction == "SHORT" and btc_surge == "PUMP"):
+            return {
+                "symbol": symbol,
+                "status": "FILTERED (BTC SURGE)",
+                "side": direction,
+                "setup": setup_res["setup"],
+                "patterns": setup_res["patterns"],
+                "score": setup_res["tech_score"],
+                "price": live_price,
+                "sl": 0.0,
+                "tp": 0.0,
+                "sl_pct": 0.0,
+                "tp_pct": 0.0,
+                "rr": 0.0,
+                "est_profit": 0.0,
+                "est_loss": 0.0,
+                "est_time": "-",
+                "forecast": f"Blocked: {direction} conflicts with active BTC {btc_surge}.",
+                "rvol": round(setup_res["rvol"], 2),
+                "rsi": round(setup_res["rsi"], 1),
+                "adx": round(setup_res["adx"], 1),
+                "note": f"Blocked by BTC live {btc_surge} guard.",
+            }
 
-        mark_info = fetch_mark_and_funding(session, symbol)
+        prem = fetch_mark_and_funding(session, symbol)
         oi_chg = fetch_oi_change_1h(session, symbol)
-        taker_ratio = fetch_taker_buy_ratio_1h(session, symbol)
+        taker_buy = fetch_taker_buy_ratio_1h(session, symbol)
         ob_imb = fetch_orderbook_imbalance(session, symbol)
-        funding_rate = mark_info["funding_rate"]
-
-        if setup_type == "LIQ-SWEEP":
-            if (direction == "SHORT" and taker_ratio > 0.48) or (direction == "LONG" and taker_ratio < 0.52):
-                base_row["note"] = "Blocked: Weak sweep taker flow"
-                return base_row
+        funding = prem["funding_rate"]
 
         deriv_score = 0
         if direction == "LONG":
-            deriv_score += 10 if oi_chg >= 0.015 else (5 if oi_chg >= 0.003 else (8 if oi_chg <= -0.02 and setup_type in ("LIQ-SWEEP", "REVERSAL") else 0))
-            deriv_score += 9 if taker_ratio >= 0.55 else (5 if taker_ratio >= 0.515 else 0)
-            deriv_score += 6 if ob_imb >= 0.12 else (3 if ob_imb >= 0.04 else 0)
-            deriv_score += 5 if funding_rate <= 0.0001 else (-6 if funding_rate >= 0.0008 else 0)
-            deriv_score += 5 if btc_bias == "BULL" else 0
+            deriv_score += 8 if oi_chg >= 0.01 else (4 if oi_chg > 0 else 0)
+            deriv_score += 8 if taker_buy >= 0.53 else (4 if taker_buy >= 0.505 else 0)
+            deriv_score += 5 if ob_imb >= 0.08 else (2 if ob_imb > 0 else 0)
+            deriv_score += 4 if -0.0005 <= funding <= 0.0004 else 0
+            if btc_bias == "BULL":
+                deriv_score += 4
+            elif btc_bias == "BEAR":
+                deriv_score -= 6
         else:
-            deriv_score += 10 if oi_chg >= 0.015 else (5 if oi_chg >= 0.003 else (8 if oi_chg <= -0.02 and setup_type in ("LIQ-SWEEP", "REVERSAL") else 0))
-            deriv_score += 9 if taker_ratio <= 0.45 else (5 if taker_ratio <= 0.485 else 0)
-            deriv_score += 6 if ob_imb <= -0.12 else (3 if ob_imb <= -0.04 else 0)
-            deriv_score += 5 if funding_rate >= -0.0001 else (-6 if funding_rate <= -0.0008 else 0)
-            deriv_score += 5 if btc_bias == "BEAR" else 0
+            deriv_score += 8 if oi_chg >= 0.01 else (4 if oi_chg > 0 else 0)
+            deriv_score += 8 if taker_buy <= 0.47 else (4 if taker_buy <= 0.495 else 0)
+            deriv_score += 5 if ob_imb <= -0.08 else (2 if ob_imb < 0 else 0)
+            deriv_score += 4 if -0.0004 <= funding <= 0.0008 else 0
+            if btc_bias == "BEAR":
+                deriv_score += 4
+            elif btc_bias == "BULL":
+                deriv_score -= 6
 
-        total_score = int(max(0, min(100, setup["tech_score"] + deriv_score)))
-        entry = live_price if live_price > 0 else mark_info["mark_price"]
-        atr_val = float(df_1h.iloc[-2]["atr"])
-        if np.isnan(atr_val) or atr_val <= 0:
-            atr_val = entry * 0.012
+        total_score = int(max(0, min(100, setup_res["tech_score"] + deriv_score)))
 
-        sl_dist = max(entry * 0.007, min(entry * 0.035, atr_val * 1.30))
-        rr_mult = 1.85
-        tp_dist = sl_dist * rr_mult
+        dyn = compute_dynamic_targets_and_forecast(
+            direction=direction,
+            setup=setup_res["setup"],
+            price=live_price,
+            details=setup_res,
+        )
 
-        sl_price = entry - sl_dist if direction == "LONG" else entry + sl_dist
-        tp_price = entry + tp_dist if direction == "LONG" else entry - tp_dist
+        notional = margin_usd * leverage
+        est_profit = round(notional * (dyn["tp_pct"] / 100.0), 2)
+        est_loss = round(notional * (dyn["sl_pct"] / 100.0), 2)
 
-        tp_pct = (tp_dist / entry) * 100.0
-        sl_pct = (sl_dist / entry) * 100.0
-        notional = float(margin_usd) * float(leverage)
-        est_profit = round(notional * (tp_pct / 100.0), 2)
-        est_loss = round(notional * (sl_pct / 100.0), 2)
+        status = "ACTIVE SIGNAL" if total_score >= min_score else "WATCHLIST"
+        note = (
+            f"{setup_res['reason']} | 4H:{setup_res['trend_4h']} 1D:{setup_res['trend_1d']} | "
+            f"OI:{oi_chg*100:+.1f}% TakerBuy:{taker_buy*100:.0f}%"
+        )
 
-        atr_pct_num = max(setup["atr_pct"] * 100.0, 0.35)
-        est_bars = max(1.0, min(6.0, tp_pct / atr_pct_num))
-        est_time = f"~{int(round(est_bars * 45))}m-{int(round(est_bars * 65))}m"
-
-        status = "ACTIVE SIGNAL" if total_score >= int(min_score) else f"NEAR ({total_score}/{min_score})"
         return {
             "symbol": symbol,
             "status": status,
             "side": direction,
-            "setup": setup_type,
+            "setup": setup_res["setup"],
+            "patterns": setup_res["patterns"],
             "score": total_score,
-            "price": entry,
-            "tp": tp_price,
-            "tp_pct": round(tp_pct, 2),
-            "sl": sl_price,
-            "sl_pct": round(sl_pct, 2),
-            "rr": rr_mult,
-            "est_time": est_time,
-            "patterns": setup["patterns"],
-            "rvol": round(setup["rvol"], 2),
-            "oi_delta": round(oi_chg * 100.0, 2),
+            "price": live_price,
+            "sl": dyn["sl"],
+            "tp": dyn["tp"],
+            "sl_pct": dyn["sl_pct"],
+            "tp_pct": dyn["tp_pct"],
+            "rr": dyn["rr"],
             "est_profit": est_profit,
             "est_loss": est_loss,
-            "note": f"{setup['reason']} | Taker {taker_ratio*100:.0f}%",
+            "est_time": dyn["est_time"],
+            "forecast": dyn["forecast"],
+            "rvol": round(setup_res["rvol"], 2),
+            "rsi": round(setup_res["rsi"], 1),
+            "adx": round(setup_res["adx"], 1),
+            "note": note,
         }
     except Exception as exc:
-        base_row["note"] = f"Error: {str(exc)[:40]}"
-        return base_row
+        return {
+            "symbol": symbol,
+            "status": "ERROR",
+            "side": "-",
+            "setup": "-",
+            "patterns": "None",
+            "score": 0,
+            "price": 0.0,
+            "sl": 0.0,
+            "tp": 0.0,
+            "sl_pct": 0.0,
+            "tp_pct": 0.0,
+            "rr": 0.0,
+            "est_profit": 0.0,
+            "est_loss": 0.0,
+            "est_time": "-",
+            "forecast": "-",
+            "rvol": 0.0,
+            "rsi": 0.0,
+            "adx": 0.0,
+            "note": f"Fetch error: {str(exc)[:60]}",
+        }
+
 
 def run_swing_scanner(
     coins: List[str],
-    leverage: int = 20,
-    margin_usd: float = 20.0,
-    min_score: int = 75,
+    leverage: int = 8,
+    margin_usd: float = 100.0,
+    min_score: int = 68,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
     session = make_session()
     btc_info = get_btc_swing_regime(session)
+    results: List[Dict[str, Any]] = []
 
-    rows: List[Dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=8) as ex:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         futures = {
-            ex.submit(_analyze_one_coin, session, sym, btc_info, leverage, margin_usd, min_score): sym
+            pool.submit(analyze_single_coin, session, sym, btc_info, leverage, margin_usd, min_score): sym
             for sym in coins
         }
         for fut in as_completed(futures):
-            rows.append(fut.result())
+            results.append(fut.result())
 
-    df_res = pd.DataFrame(rows)
-    if not df_res.empty:
-        df_res["is_active"] = (df_res["status"] == "ACTIVE SIGNAL").astype(int)
-        df_res = df_res.sort_values(by=["is_active", "score", "rvol"], ascending=[False, False, False]).drop(columns=["is_active"])
-    return df_res, btc_info
+    df = pd.DataFrame(results)
+    if not df.empty:
+        status_rank = {"ACTIVE SIGNAL": 0, "WATCHLIST": 1, "FILTERED (BTC SURGE)": 2, "NO SETUP": 3, "ERROR": 4}
+        df["_rank"] = df["status"].map(status_rank).fillna(5)
+        df = df.sort_values(by=["_rank", "score", "rvol"], ascending=[True, False, False]).drop(columns=["_rank"]).reset_index(drop=True)
+
+    return df, btc_info
