@@ -72,7 +72,8 @@ def send_telegram_message(text: str) -> tuple[bool, str]:
     token, chat_id = get_telegram_credentials()
     if not token or not chat_id:
         return False, "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Streamlit Secrets."
-    url = f"https://telegram.org{token}/sendMessage"
+        url = f"https://telegram.org{token}/sendMessage"
+
     payload = {
         "chat_id": chat_id,
         "text": text,
