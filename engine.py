@@ -10,6 +10,8 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 BINANCE_FAPI_BASE = "https://binance.com"
+BYBIT_API_BASE = "https://bybit.com"
+MEXC_CONTRACT_BASE = "https://mexc.com"
 PKT_TZ = ZoneInfo("Asia/Karachi")
 
 DEFAULT_SWING_COINS = [
@@ -17,33 +19,26 @@ DEFAULT_SWING_COINS = [
     "ADAUSDT", "AVAXUSDT", "SUIUSDT", "LINKUSDT", "LTCUSDT", "DOTUSDT",
 ]
 
-# Favorable High-Trust PKT Trading Windows (start_hour, start_min, end_hour, end_min, label)
 FAVORABLE_PKT_WINDOWS = [
     (14, 5, 15, 15, "Afternoon Window (02:05 PM – 03:15 PM PKT | Post-London Open)"),
     (20, 5, 21, 30, "Primary US Window (08:05 PM – 09:30 PM PKT | Post-US Open)"),
 ]
 
-
 def get_pkt_window_status(now_pkt: Optional[datetime] = None) -> Dict[str, Any]:
-    """
-    Checks if current PKT time is inside a high-trust window and outside the :58-:04 candle rollover.
-    """
     dt = now_pkt or datetime.now(PKT_TZ)
     minute = dt.minute
     mins_since_midnight = dt.hour * 60 + minute
 
-    # 1. Hourly candle-close rollover guard (:58 to :04)
     if minute >= 58 or minute <= 4:
         wait_mins = (60 - minute + 5) if minute >= 58 else (5 - minute)
         return {
             "is_favorable": False,
             "is_rollover": True,
             "status_label": "CANDLE ROLLOVER PAUSE (:58–:04)",
-            "message": f"1H/4H candle closing & Binance OI/Volume settling. Resumes at :05 (~{wait_mins}m).",
+            "message": f"1H/4H candle closing & OI/Volume settling. Resumes at :05 (~{wait_mins}m).",
             "windows_text": "02:05 PM – 03:15 PM PKT  |  08:05 PM – 09:30 PM PKT (Pauses :58–:04 hourly)",
         }
 
-    # 2. Check favorable PKT windows
     for sh, sm, eh, em, label in FAVORABLE_PKT_WINDOWS:
         start_m = sh * 60 + sm
         end_m = eh * 60 + em
@@ -57,7 +52,6 @@ def get_pkt_window_status(now_pkt: Optional[datetime] = None) -> Dict[str, Any]:
                 "windows_text": "02:05 PM – 03:15 PM PKT  |  08:05 PM – 09:30 PM PKT (Pauses :58–:04 hourly)",
             }
 
-    # 3. Outside favorable windows -> compute next window
     upcoming = []
     for sh, sm, eh, em, label in FAVORABLE_PKT_WINDOWS:
         start_m = sh * 60 + sm
@@ -77,98 +71,239 @@ def get_pkt_window_status(now_pkt: Optional[datetime] = None) -> Dict[str, Any]:
         "windows_text": "02:05 PM – 03:15 PM PKT  |  08:05 PM – 09:30 PM PKT (Pauses :58–:04 hourly)",
     }
 
-
 def make_session() -> requests.Session:
     session = requests.Session()
     retry = Retry(
-        total=2,
-        backoff_factor=0.3,
+        total=1,
+        backoff_factor=0.2,
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=("GET",),
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=32, pool_maxsize=32)
     session.mount("https://", adapter)
-    session.headers.update({"User-Agent": "Mozilla/5.0 SwingScanner/2.1"})
+    session.headers.update({"User-Agent": "Mozilla/5.0 SwingScanner/2.2"})
     return session
-def fetch_klines(session: requests.Session, symbol: str, interval: str, limit: int = 220) -> pd.DataFrame:
-    params = {"symbol": symbol, "interval": interval, "limit": limit}
-    r = session.get(f"{BINANCE_FAPI_BASE}/fapi/v1/klines", params=params, timeout=10)
-    r.raise_for_status()
-    raw = r.json()
-    if not raw:
-        return pd.DataFrame()
+BINANCE_FAPI_BASE = "https://fapi." + "binance.com"
+BYBIT_API_BASE = "https://api." + "bybit.com"
+MEXC_CONTRACT_BASE = "https://contract." + "mexc.com"
 
-    cols = [
-        "open_time", "open", "high", "low", "close", "volume",
-        "close_time", "quote_vol", "trades", "taker_buy_base", "taker_buy_quote", "ignore",
-    ]
-    df = pd.DataFrame(raw, columns=cols)
-    for c in ["open", "high", "low", "close", "volume", "quote_vol", "taker_buy_base", "taker_buy_quote"]:
-        df[c] = df[c].astype(float)
-    df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
+def _to_mexc_symbol(symbol: str) -> str:
+    return symbol[:-4] + "_USDT" if symbol.endswith("USDT") else symbol
+
+def fetch_klines(session: requests.Session, symbol: str, interval: str, limit: int = 220) -> pd.DataFrame:
+    # 1. Try Binance Futures
+    try:
+        r = session.get(
+            f"{BINANCE_FAPI_BASE}/fapi/v1/klines",
+            params={"symbol": symbol, "interval": interval, "limit": limit},
+            timeout=5,
+        )
+        if r.status_code == 200:
+            raw = r.json()
+            if isinstance(raw, list) and len(raw) >= 50:
+                cols = [
+                    "open_time", "open", "high", "low", "close", "volume",
+                    "close_time", "quote_vol", "trades", "taker_buy_base", "taker_buy_quote", "ignore",
+                ]
+                df = pd.DataFrame(raw, columns=cols)
+                for c in ["open", "high", "low", "close", "volume", "quote_vol"]:
+                    df[c] = df[c].astype(float)
+                df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True)
+                return df
+    except Exception:
+        pass
+
+    # 2. Fallback to Bybit V5 Linear Perpetual
+    bybit_map = {"1h": "60", "4h": "240", "1d": "D"}
+    try:
+        r = session.get(
+            f"{BYBIT_API_BASE}/v5/market/kline",
+            params={"category": "linear", "symbol": symbol, "interval": bybit_map[interval], "limit": limit},
+            timeout=6,
+        )
+        if r.status_code == 200:
+            rows = r.json().get("result", {}).get("list", [])
+            if len(rows) >= 50:
+                rows = list(reversed(rows))
+                df = pd.DataFrame(rows, columns=["open_time", "open", "high", "low", "close", "volume", "quote_vol"])
+                for c in ["open", "high", "low", "close", "volume", "quote_vol"]:
+                    df[c] = df[c].astype(float)
+                df["open_time"] = pd.to_datetime(df["open_time"].astype(np.int64), unit="ms", utc=True)
+                return df
+    except Exception:
+        pass
+
+    # 3. Fallback to MEXC USDT Futures
+    mexc_map = {"1h": "Hour1", "4h": "Hour4", "1d": "Day1"}
+    mexc_sym = _to_mexc_symbol(symbol)
+    r = session.get(
+        f"{MEXC_CONTRACT_BASE}/api/v1/contract/kline/{mexc_sym}",
+        params={"interval": mexc_map[interval]},
+        timeout=7,
+    )
+    r.raise_for_status()
+    data = r.json().get("data", {})
+    times = data.get("time", [])
+    if not times:
+        return pd.DataFrame()
+    df = pd.DataFrame({
+        "open_time": pd.to_datetime(times[-limit:], unit="s", utc=True),
+        "open": [float(x) for x in data["open"][-limit:]],
+        "high": [float(x) for x in data["high"][-limit:]],
+        "low": [float(x) for x in data["low"][-limit:]],
+        "close": [float(x) for x in data["close"][-limit:]],
+        "volume": [float(x) for x in data["vol"][-limit:]],
+        "quote_vol": [float(x) for x in data.get("amount", data["vol"])[-limit:]],
+    })
     return df
 
-
 def fetch_mark_and_funding(session: requests.Session, symbol: str) -> Dict[str, float]:
+    # 1. Binance
     try:
-        r = session.get(f"{BINANCE_FAPI_BASE}/fapi/v1/premiumIndex", params={"symbol": symbol}, timeout=6)
-        r.raise_for_status()
-        d = r.json()
-        return {
-            "mark_price": float(d.get("markPrice", 0.0)),
-            "funding_rate": float(d.get("lastFundingRate", 0.0)),
-        }
+        r = session.get(f"{BINANCE_FAPI_BASE}/fapi/v1/premiumIndex", params={"symbol": symbol}, timeout=4)
+        if r.status_code == 200:
+            d = r.json()
+            return {"mark_price": float(d.get("markPrice", 0.0)), "funding_rate": float(d.get("lastFundingRate", 0.0))}
     except Exception:
-        return {"mark_price": 0.0, "funding_rate": 0.0}
+        pass
 
+    # 2. Bybit
+    try:
+        r = session.get(
+            f"{BYBIT_API_BASE}/v5/market/tickers",
+            params={"category": "linear", "symbol": symbol},
+            timeout=5,
+        )
+        if r.status_code == 200:
+            items = r.json().get("result", {}).get("list", [])
+            if items:
+                return {
+                    "mark_price": float(items[0].get("markPrice", 0.0)),
+                    "funding_rate": float(items[0].get("fundingRate", 0.0)),
+                }
+    except Exception:
+        pass
+
+    # 3. MEXC
+    try:
+        mexc_sym = _to_mexc_symbol(symbol)
+        r = session.get(f"{MEXC_CONTRACT_BASE}/api/v1/contract/ticker", params={"symbol": mexc_sym}, timeout=5)
+        if r.status_code == 200:
+            d = r.json().get("data", {})
+            return {
+                "mark_price": float(d.get("fairPrice", d.get("lastPrice", 0.0))),
+                "funding_rate": float(d.get("fundingRate", 0.0)),
+            }
+    except Exception:
+        pass
+    return {"mark_price": 0.0, "funding_rate": 0.0}
 
 def fetch_oi_change_1h(session: requests.Session, symbol: str) -> float:
+    # 1. Binance
     try:
         r = session.get(
             f"{BINANCE_FAPI_BASE}/futures/data/openInterestHist",
             params={"symbol": symbol, "period": "15m", "limit": 6},
-            timeout=6,
+            timeout=4,
         )
-        r.raise_for_status()
-        data = r.json()
-        if len(data) >= 5:
-            oi_now = float(data[-1]["sumOpenInterestValue"])
-            oi_1h_ago = float(data[-5]["sumOpenInterestValue"])
-            if oi_1h_ago > 0:
-                return (oi_now - oi_1h_ago) / oi_1h_ago
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list) and len(data) >= 5:
+                oi_now = float(data[-1]["sumOpenInterestValue"])
+                oi_1h = float(data[-5]["sumOpenInterestValue"])
+                if oi_1h > 0:
+                    return (oi_now - oi_1h) / oi_1h
+    except Exception:
+        pass
+
+    # 2. Bybit
+    try:
+        r = session.get(
+            f"{BYBIT_API_BASE}/v5/market/open-interest",
+            params={"category": "linear", "symbol": symbol, "intervalTime": "15min", "limit": 6},
+            timeout=5,
+        )
+        if r.status_code == 200:
+            items = r.json().get("result", {}).get("list", [])
+            if len(items) >= 5:
+                oi_now = float(items[0]["openInterest"])
+                oi_1h = float(items[4]["openInterest"])
+                if oi_1h > 0:
+                    return (oi_now - oi_1h) / oi_1h
     except Exception:
         pass
     return 0.0
 
-
 def fetch_taker_buy_ratio_1h(session: requests.Session, symbol: str) -> float:
+    # 1. Binance
     try:
         r = session.get(
             f"{BINANCE_FAPI_BASE}/futures/data/takerlongshortRatio",
             params={"symbol": symbol, "period": "15m", "limit": 4},
-            timeout=6,
+            timeout=4,
         )
-        r.raise_for_status()
-        data = r.json()
-        if data:
-            ratios = [float(x["buySellRatio"]) for x in data]
-            avg_bs = float(np.mean(ratios))
-            return avg_bs / (1.0 + avg_bs)
+        if r.status_code == 200:
+            data = r.json()
+            if isinstance(data, list) and data:
+                avg_bs = float(np.mean([float(x["buySellRatio"]) for x in data]))
+                return avg_bs / (1.0 + avg_bs)
+    except Exception:
+        pass
+
+    # 2. Bybit Account Long/Short Ratio fallback
+    try:
+        r = session.get(
+            f"{BYBIT_API_BASE}/v5/market/account-ratio",
+            params={"category": "linear", "symbol": symbol, "period": "15min", "limit": 4},
+            timeout=5,
+        )
+        if r.status_code == 200:
+            items = r.json().get("result", {}).get("list", [])
+            if items:
+                return float(np.mean([float(x["buyRatio"]) for x in items]))
     except Exception:
         pass
     return 0.5
 
-
 def fetch_orderbook_imbalance(session: requests.Session, symbol: str) -> float:
+    # 1. Binance
     try:
-        r = session.get(f"{BINANCE_FAPI_BASE}/fapi/v1/depth", params={"symbol": symbol, "limit": 20}, timeout=6)
-        r.raise_for_status()
-        d = r.json()
-        bid_vol = sum(float(p) * float(q) for p, q in d.get("bids", []))
-        ask_vol = sum(float(p) * float(q) for p, q in d.get("asks", []))
-        tot = bid_vol + ask_vol
-        if tot > 0:
-            return (bid_vol - ask_vol) / tot
+        r = session.get(f"{BINANCE_FAPI_BASE}/fapi/v1/depth", params={"symbol": symbol, "limit": 20}, timeout=4)
+        if r.status_code == 200:
+            d = r.json()
+            bid_vol = sum(float(p) * float(q) for p, q in d.get("bids", []))
+            ask_vol = sum(float(p) * float(q) for p, q in d.get("asks", []))
+            if bid_vol + ask_vol > 0:
+                return (bid_vol - ask_vol) / (bid_vol + ask_vol)
+    except Exception:
+        pass
+
+    # 2. Bybit
+    try:
+        r = session.get(
+            f"{BYBIT_API_BASE}/v5/market/orderbook",
+            params={"category": "linear", "symbol": symbol, "limit": 25},
+            timeout=5,
+        )
+        if r.status_code == 200:
+            d = r.json().get("result", {})
+            bid_vol = sum(float(p) * float(q) for p, q in d.get("b", []))
+            ask_vol = sum(float(p) * float(q) for p, q in d.get("a", []))
+            if bid_vol + ask_vol > 0:
+                return (bid_vol - ask_vol) / (bid_vol + ask_vol)
+    except Exception:
+        pass
+
+    # 3. MEXC
+    try:
+        mexc_sym = _to_mexc_symbol(symbol)
+        r = session.get(f"{MEXC_CONTRACT_BASE}/api/v1/contract/depth/{mexc_sym}", params={"limit": 20}, timeout=5)
+        if r.status_code == 200:
+            d = r.json().get("data", {})
+            bid_vol = sum(float(x[0]) * float(x[1]) for x in d.get("bids", []))
+            ask_vol = sum(float(x[0]) * float(x[1]) for x in d.get("asks", []))
+            if bid_vol + ask_vol > 0:
+                return (bid_vol - ask_vol) / (bid_vol + ask_vol)
     except Exception:
         pass
     return 0.0
@@ -215,7 +350,6 @@ def add_indicators(df: pd.DataFrame) -> pd.DataFrame:
     df["vwap"] = (tp * vol).rolling(24).sum() / vol.rolling(24).sum().replace(0, np.nan)
     return df
 
-
 def trend_state(df: pd.DataFrame, idx: int = -2) -> Dict[str, Any]:
     if len(df) < 55:
         return {"trend": "NEUTRAL", "adx": 0.0, "close": 0.0}
@@ -232,11 +366,9 @@ def trend_state(df: pd.DataFrame, idx: int = -2) -> Dict[str, Any]:
         tr = "NEUTRAL"
     return {"trend": tr, "adx": adx, "close": c}
 
-
 def swing_levels(df: pd.DataFrame, lookback: int = 24) -> Tuple[float, float]:
     sub = df.iloc[-lookback:]
     return float(sub["high"].max()), float(sub["low"].min())
-
 
 def _scan_tf_patterns(df: pd.DataFrame, tf_label: str) -> List[Dict[str, Any]]:
     found: List[Dict[str, Any]] = []
@@ -290,7 +422,6 @@ def _scan_tf_patterns(df: pd.DataFrame, tf_label: str) -> List[Dict[str, Any]]:
         found.append({"tag": f"{tf_label}-BearFlag", "direction": "SHORT", "bonus": w_flag})
 
     return found
-
 
 def detect_candlestick_patterns(df_1h: pd.DataFrame, df_4h: pd.DataFrame) -> List[Dict[str, Any]]:
     return _scan_tf_patterns(df_1h, "1H") + _scan_tf_patterns(df_4h, "4H")
@@ -418,7 +549,6 @@ def detect_big_move_setup(df_1h: pd.DataFrame, df_4h: pd.DataFrame, df_1d: pd.Da
         "bb_upper": bb_upper,
         "bb_lower": bb_lower,
     }
-
 
 def get_btc_swing_regime(session: requests.Session) -> Dict[str, Any]:
     try:
@@ -733,7 +863,6 @@ def analyze_single_coin(
             "adx": 0.0,
             "note": f"Fetch error: {str(exc)[:60]}",
         }
-
 
 def run_swing_scanner(
     coins: List[str],
