@@ -49,7 +49,7 @@ def make_session() -> requests.Session:
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=16)
     session.mount("https://", adapter)
-    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Bot/4.0"})
+    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Bot/5.0"})
     return session
 
 def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", limit: int = 210) -> pd.DataFrame:
@@ -219,8 +219,8 @@ def find_deep_fvgs(
     return fvgs
 def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str, Any]:
     """
-    Detects Bullish or Bearish CHoCH -> BOS -> Fibonacci 0.618-0.786 Golden Pocket
-    with Deep Discount/Premium FVG alignment and single Take Profit (TP) at swing liquidity.
+    Detects fresh Bullish or Bearish CHoCH -> BOS -> Fibonacci 0.618-0.786 Golden Pocket
+    with Deep Discount/Premium FVG alignment, strict 0.786 close invalidation, and single TP.
     """
     if df.empty or len(df) < 70:
         return {"valid": False}
@@ -267,7 +267,8 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 if closes[idx] > bos_level:
                     bos_close_idx = idx
                     break
-            if bos_close_idx is None or (n_closed - bos_close_idx) > 45:
+            # Freshness cap: ignore stale BOS older than 18 closed candles
+            if bos_close_idx is None or (n_closed - bos_close_idx) > 18:
                 continue
 
             post_bos_highs = highs[p4["idx"] : n_closed]
@@ -281,15 +282,16 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
             if leg_range / max(imp_low, 1e-12) < 0.015:
                 continue
 
-            if imp_high_idx + 1 < n_closed:
-                min_after_peak = float(np.min(lows[imp_high_idx + 1 :]))
-                if min_after_peak <= imp_low * 0.998:
-                    continue
-
             fib_500 = imp_high - 0.500 * leg_range
             fib_618 = imp_high - 0.618 * leg_range
             fib_705 = imp_high - 0.705 * leg_range
             fib_786 = imp_high - 0.786 * leg_range
+
+            # Strict 0.786 Close Invalidation: discard if any candle already closed below Fib 0.786
+            if imp_high_idx + 1 < n_closed:
+                min_close_after_peak = float(np.min(closes[imp_high_idx + 1 : n_closed]))
+                if min_close_after_peak < fib_786:
+                    continue
 
             deep_fvgs = find_deep_fvgs(df, imp_low_idx, imp_high_idx, "LONG", fib_618, fib_786)
             chosen_fvg = deep_fvgs[-1] if deep_fvgs else None
@@ -307,7 +309,7 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
             sl_price = imp_low * 0.9975
             tp_price = imp_high
 
-            if entry_price <= sl_price or live_price <= sl_price:
+            if entry_price <= sl_price or live_price < fib_786 * 0.998:
                 continue
 
             best_setup = {
@@ -362,7 +364,8 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 if closes[idx] < bos_level:
                     bos_close_idx = idx
                     break
-            if bos_close_idx is None or (n_closed - bos_close_idx) > 45:
+            # Freshness cap: ignore stale BOS older than 18 closed candles
+            if bos_close_idx is None or (n_closed - bos_close_idx) > 18:
                 continue
 
             post_bos_lows = lows[p4["idx"] : n_closed]
@@ -376,15 +379,16 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
             if leg_range / max(imp_low, 1e-12) < 0.015:
                 continue
 
-            if imp_low_idx + 1 < n_closed:
-                max_after_trough = float(np.max(highs[imp_low_idx + 1 :]))
-                if max_after_trough >= imp_high * 1.002:
-                    continue
-
             fib_500 = imp_low + 0.500 * leg_range
             fib_618 = imp_low + 0.618 * leg_range
             fib_705 = imp_low + 0.705 * leg_range
             fib_786 = imp_low + 0.786 * leg_range
+
+            # Strict 0.786 Close Invalidation: discard if any candle already closed above Fib 0.786
+            if imp_low_idx + 1 < n_closed:
+                max_close_after_trough = float(np.max(closes[imp_low_idx + 1 : n_closed]))
+                if max_close_after_trough > fib_786:
+                    continue
 
             deep_fvgs = find_deep_fvgs(df, imp_high_idx, imp_low_idx, "SHORT", fib_618, fib_786)
             chosen_fvg = deep_fvgs[-1] if deep_fvgs else None
@@ -402,7 +406,7 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
             sl_price = imp_high * 1.0025
             tp_price = imp_low
 
-            if entry_price >= sl_price or live_price >= sl_price:
+            if entry_price >= sl_price or live_price > fib_786 * 1.002:
                 continue
 
             best_setup = {
@@ -440,7 +444,7 @@ def send_telegram_smc_alert(bot_token: str, chat_id: str, item: Dict[str, Any], 
 
     side_icon = "🟢 LONG" if item.get("side") == "LONG" else "🔴 SHORT"
     msg = (
-        f"📐 <b>TOP NEAR-ENTRY SMC SIGNAL ({timeframe.upper()})</b>\n"
+        f"📐 <b>CONFIRMED SMC SIGNAL ({timeframe.upper()})</b>\n"
         f"Pair: <b>{item['symbol']}</b> | {side_icon}\n"
         f"Status: <b>{item['status']}</b> ({item.get('dist_pct', 0):.2f}% from entry)\n"
         f"4H Trend: <b>{item.get('trend_4h', 'N/A')}</b> | Score: <b>{item['score']}/100</b>\n\n"
@@ -507,7 +511,7 @@ def analyze_smc_coin(
         if not smc.get("valid"):
             out = dict(base_empty)
             out["status"] = "NO STRUCTURE"
-            out["entry_timing"] = "No active CHoCH + BOS + Fib structure on current chart."
+            out["entry_timing"] = "No fresh CHoCH + BOS + Fib structure on current chart."
             out["live_price"] = live_price
             out["df"] = df
             return out
@@ -583,11 +587,31 @@ def analyze_smc_coin(
 
         in_zone = (zone_bot * 0.9985) <= live_price <= (zone_top * 1.0015)
 
-        if in_zone:
+        # Candle-Bounce / Rejection Confirmation to avoid falling knives
+        last_closed = df.iloc[-2]
+        live_candle = df.iloc[-1]
+        if direction == "LONG":
+            has_rejection = (
+                float(live_candle["close"]) > float(live_candle["open"])
+                or float(last_closed["close"]) > float(last_closed["open"])
+            )
+        else:
+            has_rejection = (
+                float(live_candle["close"]) < float(live_candle["open"])
+                or float(last_closed["close"]) < float(last_closed["open"])
+            )
+
+        if in_zone and has_rejection:
             status = "ENTER NOW (IN ZONE)"
             entry_timing = (
-                f"ACTIVE NOW ({abs_dist_pct:.2f}% from entry): Price ({fmt_price(live_price)}) is inside the 0.618–0.786 Fib + FVG zone. "
+                f"CONFIRMED BOUNCE ({abs_dist_pct:.2f}% from entry): Price ({fmt_price(live_price)}) is rejecting the 0.618–0.786 Fib + FVG zone. "
                 f"Enter {direction} around {fmt_price(entry)}."
+            )
+        elif in_zone and not has_rejection:
+            status = "WAIT FOR REJECTION"
+            entry_timing = (
+                f"IN ZONE — WAIT FOR CANDLE BOUNCE: Price ({fmt_price(live_price)}) reached the Golden Pocket, "
+                f"but no {direction} rejection candle has closed yet. Avoid catching a falling knife."
             )
         elif direction == "LONG" and live_price > zone_top:
             status = "LIMIT ORDER READY"
@@ -605,7 +629,7 @@ def analyze_smc_coin(
             status = "DEEP RETRACEMENT"
             entry_timing = (
                 f"DEEP ZONE ({abs_dist_pct:.2f}% from ideal entry): "
-                f"Look for rejection candle near {fmt_price(entry)} before SL {fmt_price(sl)}."
+                f"Wait for {direction} rejection candle near {fmt_price(entry)} before SL {fmt_price(sl)}."
             )
 
         score = 60
@@ -617,8 +641,8 @@ def analyze_smc_coin(
             score += 9
         elif rr >= 1.4:
             score += 5
-        if in_zone:
-            score += 8
+        if in_zone and has_rejection:
+            score += 10
         elif abs_dist_pct <= 1.5:
             score += 5
 
@@ -653,7 +677,6 @@ def analyze_smc_coin(
         out["status"] = "ERROR"
         out["entry_timing"] = f"Error: {str(exc)[:60]}"
         return out
-
 
 def run_smc_scanner(
     coins: List[str],
@@ -694,13 +717,15 @@ def run_smc_scanner(
             return (0, -r.get("score", 0), dist_val)
         if st_val == "LIMIT ORDER READY":
             return (1, dist_val, -r.get("score", 0))
-        if st_val == "DEEP RETRACEMENT":
+        if st_val == "WAIT FOR REJECTION":
             return (2, dist_val, -r.get("score", 0))
+        if st_val == "DEEP RETRACEMENT":
+            return (3, dist_val, -r.get("score", 0))
         if st_val.startswith("FILTERED"):
-            return (3, -r.get("rr", 0), dist_val)
+            return (4, -r.get("rr", 0), dist_val)
         if st_val == "NO STRUCTURE":
-            return (4, 999.0, 0)
-        return (5, 999.0, 0)
+            return (5, 999.0, 0)
+        return (6, 999.0, 0)
 
     results.sort(key=_rank)
     return results
