@@ -49,7 +49,7 @@ def make_session() -> requests.Session:
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=16)
     session.mount("https://", adapter)
-    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Bot/5.0"})
+    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Bot/6.0"})
     return session
 
 def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", limit: int = 210) -> pd.DataFrame:
@@ -125,25 +125,32 @@ def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", l
 
     return pd.DataFrame()
 
-def get_4h_trend_bias(session: requests.Session, symbol: str, df_4h_override: Optional[pd.DataFrame] = None) -> str:
+def get_4h_context(session: requests.Session, symbol: str, df_4h_override: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
+    """
+    Returns 4H EMA trend bias plus major 4H external swing liquidity highs and lows
+    (used as structural macro TP targets like Screenshot 2).
+    """
     df4 = df_4h_override if (df_4h_override is not None and not df_4h_override.empty) else fetch_klines(session, symbol, interval="4h", limit=210)
     if df4.empty or len(df4) < 60:
-        return "NEUTRAL"
+        return {"bias": "NEUTRAL", "ext_highs": [], "ext_lows": []}
 
     closes = df4["close"]
     ema50 = float(closes.ewm(span=50, adjust=False).mean().iloc[-1])
     ema200 = float(closes.ewm(span=min(200, len(df4)), adjust=False).mean().iloc[-1])
     last_close = float(closes.iloc[-1])
 
-    if last_close > ema50 and ema50 >= ema200:
-        return "BULLISH"
-    if last_close < ema50 and ema50 <= ema200:
-        return "BEARISH"
-    if last_close > ema200 and last_close > ema50:
-        return "BULLISH"
-    if last_close < ema200 and last_close < ema50:
-        return "BEARISH"
-    return "NEUTRAL"
+    if (last_close > ema50 and ema50 >= ema200) or (last_close > ema200 and last_close > ema50):
+        bias = "BULLISH"
+    elif (last_close < ema50 and ema50 <= ema200) or (last_close < ema200 and last_close < ema50):
+        bias = "BEARISH"
+    else:
+        bias = "NEUTRAL"
+
+    pivs_4h = find_fractal_pivots(df4, left=3, right=3)
+    ext_highs = sorted([p["price"] for p in pivs_4h if p["type"] == "HIGH"])
+    ext_lows = sorted([p["price"] for p in pivs_4h if p["type"] == "LOW"], reverse=True)
+
+    return {"bias": bias, "ext_highs": ext_highs, "ext_lows": ext_lows}
 
 def find_fractal_pivots(df: pd.DataFrame, left: int = 2, right: int = 2) -> List[Dict[str, Any]]:
     pivots: List[Dict[str, Any]] = []
@@ -217,10 +224,78 @@ def find_deep_fvgs(
                         "overlaps_gp": overlaps_gp,
                     })
     return fvgs
-def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str, Any]:
+def _select_external_liquidity_tp(
+    direction: str,
+    entry_price: float,
+    sl_price: float,
+    imp_extreme: float,
+    ltf_pivots: List[Dict[str, Any]],
+    htf_ext_levels: List[float],
+    min_rr: float = 2.0,
+) -> tuple[float, str]:
     """
-    Detects fresh Bullish or Bearish CHoCH -> BOS -> Fibonacci 0.618-0.786 Golden Pocket
-    with Deep Discount/Premium FVG alignment, strict 0.786 close invalidation, and single TP.
+    Selects the structural Take Profit at the next unmitigated External Liquidity Swing
+    (major prior swing high/low on LTF or 4H) beyond the local BOS impulse—matching the
+    large green Target zone in Screenshot 2 rather than stopping early at local BOS.
+    """
+    risk_dist = abs(entry_price - sl_price)
+    min_tp_dist = max(risk_dist * min_rr, abs(imp_extreme - entry_price) * 1.15)
+    max_tp_dist = risk_dist * 8.5
+
+    candidates: List[tuple[float, str]] = []
+
+    if direction == "LONG":
+        for p in ltf_pivots:
+            if p["type"] == "HIGH" and p["price"] > imp_extreme * 1.003:
+                candidates.append((float(p["price"]), "LTF External Swing High"))
+        for lvl in htf_ext_levels:
+            if lvl > imp_extreme * 1.003:
+                candidates.append((float(lvl), "4H External Liquidity High"))
+
+        candidates.sort(key=lambda x: x[0])
+        for price_lvl, label in candidates:
+            dist = price_lvl - entry_price
+            if min_tp_dist <= dist <= max_tp_dist:
+                return price_lvl, label
+
+        # Structural fallback: Fib -0.618 / -1.0 Measured Move Expansion above impulse high
+        leg = max(imp_extreme - sl_price, risk_dist)
+        ext_target = round(imp_extreme + 0.618 * leg, 8)
+        if ext_target - entry_price < risk_dist * min_rr:
+            ext_target = round(imp_extreme + 1.0 * leg, 8)
+        return ext_target, "Fib -0.618 External Expansion"
+
+    else:
+        for p in ltf_pivots:
+            if p["type"] == "LOW" and p["price"] < imp_extreme * 0.997:
+                candidates.append((float(p["price"]), "LTF External Swing Low"))
+        for lvl in htf_ext_levels:
+            if lvl < imp_extreme * 0.997:
+                candidates.append((float(lvl), "4H External Liquidity Low"))
+
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        for price_lvl, label in candidates:
+            dist = entry_price - price_lvl
+            if min_tp_dist <= dist <= max_tp_dist:
+                return price_lvl, label
+
+        # Structural fallback: Fib -0.618 / -1.0 Measured Move Expansion below impulse low
+        leg = max(sl_price - imp_extreme, risk_dist)
+        ext_target = round(imp_extreme - 0.618 * leg, 8)
+        if entry_price - ext_target < risk_dist * min_rr:
+            ext_target = round(imp_extreme - 1.0 * leg, 8)
+        return ext_target, "Fib -0.618 External Expansion"
+
+
+def detect_smc_choch_bos_fib(
+    df: pd.DataFrame,
+    pivot_bars: int = 2,
+    htf_ctx: Optional[Dict[str, Any]] = None,
+    min_rr: float = 2.0,
+) -> Dict[str, Any]:
+    """
+    Detects completed CHoCH -> BOS -> Pullback into 0.618-0.786 Golden Pocket + Deep FVG,
+    with tight SL below 0.786/OB and large structural TP at External Swing Liquidity.
     """
     if df.empty or len(df) < 70:
         return {"valid": False}
@@ -234,13 +309,14 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
     lows = df["low"].values
     live_price = float(closes[-1])
     n_closed = len(df) - 1
+    htf_ctx = htf_ctx or {"bias": "NEUTRAL", "ext_highs": [], "ext_lows": []}
 
     best_setup: Optional[Dict[str, Any]] = None
 
     for k in range(len(pivots) - 4, 1, -1):
         p0, p1, p2, p3, p4 = pivots[k - 1], pivots[k], pivots[k + 1], pivots[k + 2], pivots[k + 3]
 
-        # CASE A: BULLISH CHoCH -> BULLISH BOS -> PULLBACK TO 0.618-0.786 FIB
+        # CASE A: BULLISH CHoCH -> BULLISH BOS -> PULLBACK TO 0.618-0.786 FIB -> EXTERNAL HIGH TP
         if (
             p0["type"] == "HIGH"
             and p1["type"] == "LOW"
@@ -267,13 +343,17 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 if closes[idx] > bos_level:
                     bos_close_idx = idx
                     break
-            # Freshness cap: ignore stale BOS older than 18 closed candles
-            if bos_close_idx is None or (n_closed - bos_close_idx) > 18:
+            if bos_close_idx is None or (n_closed - bos_close_idx) > 22:
                 continue
 
             post_bos_highs = highs[p4["idx"] : n_closed]
             rel_peak = int(np.argmax(post_bos_highs))
             imp_high_idx = p4["idx"] + rel_peak
+
+            # Completed-leg rule: at least 2 closed pullback candles must exist after impulse peak
+            if (n_closed - 1 - imp_high_idx) < 2:
+                continue
+
             imp_high = float(highs[imp_high_idx])
             imp_low = float(p3["price"])
             imp_low_idx = int(p3["idx"])
@@ -287,11 +367,10 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
             fib_705 = imp_high - 0.705 * leg_range
             fib_786 = imp_high - 0.786 * leg_range
 
-            # Strict 0.786 Close Invalidation: discard if any candle already closed below Fib 0.786
-            if imp_high_idx + 1 < n_closed:
-                min_close_after_peak = float(np.min(closes[imp_high_idx + 1 : n_closed]))
-                if min_close_after_peak < fib_786:
-                    continue
+            # Strict 0.786 Close Invalidation
+            min_close_after_peak = float(np.min(closes[imp_high_idx + 1 : n_closed]))
+            if min_close_after_peak < fib_786:
+                continue
 
             deep_fvgs = find_deep_fvgs(df, imp_low_idx, imp_high_idx, "LONG", fib_618, fib_786)
             chosen_fvg = deep_fvgs[-1] if deep_fvgs else None
@@ -306,10 +385,24 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 zone_top = fib_618
                 zone_bot = fib_786
 
-            sl_price = imp_low * 0.9975
-            tp_price = imp_high
+            # Tight structural SL just below Fib 0.786 / Order Block zone (like Screenshot 2)
+            sl_price = round(min(fib_786, zone_bot) * 0.9965, 8)
+            if entry_price <= sl_price or live_price <= sl_price:
+                continue
 
-            if entry_price <= sl_price or live_price < fib_786 * 0.998:
+            prior_pivots = [p for p in pivots if p["idx"] < imp_low_idx]
+            tp_price, tp_label = _select_external_liquidity_tp(
+                direction="LONG",
+                entry_price=entry_price,
+                sl_price=sl_price,
+                imp_extreme=imp_high,
+                ltf_pivots=prior_pivots,
+                htf_ext_levels=htf_ctx.get("ext_highs", []),
+                min_rr=min_rr,
+            )
+
+            # Never allow TP to sit near or below live price
+            if tp_price <= max(live_price * 1.005, imp_high):
                 continue
 
             best_setup = {
@@ -333,11 +426,12 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 "entry": entry_price,
                 "sl": sl_price,
                 "tp": tp_price,
+                "tp_label": tp_label,
                 "live_price": live_price,
             }
             break
 
-        # CASE B: BEARISH CHoCH -> BEARISH BOS -> PULLBACK TO 0.618-0.786 FIB
+        # CASE B: BEARISH CHoCH -> BEARISH BOS -> PULLBACK TO 0.618-0.786 FIB -> EXTERNAL LOW TP
         if (
             p0["type"] == "LOW"
             and p1["type"] == "HIGH"
@@ -364,13 +458,17 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 if closes[idx] < bos_level:
                     bos_close_idx = idx
                     break
-            # Freshness cap: ignore stale BOS older than 18 closed candles
-            if bos_close_idx is None or (n_closed - bos_close_idx) > 18:
+            if bos_close_idx is None or (n_closed - bos_close_idx) > 22:
                 continue
 
             post_bos_lows = lows[p4["idx"] : n_closed]
             rel_trough = int(np.argmin(post_bos_lows))
             imp_low_idx = p4["idx"] + rel_trough
+
+            # Completed-leg rule: at least 2 closed pullback candles must exist after impulse trough
+            if (n_closed - 1 - imp_low_idx) < 2:
+                continue
+
             imp_low = float(lows[imp_low_idx])
             imp_high = float(p3["price"])
             imp_high_idx = int(p3["idx"])
@@ -384,11 +482,10 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
             fib_705 = imp_low + 0.705 * leg_range
             fib_786 = imp_low + 0.786 * leg_range
 
-            # Strict 0.786 Close Invalidation: discard if any candle already closed above Fib 0.786
-            if imp_low_idx + 1 < n_closed:
-                max_close_after_trough = float(np.max(closes[imp_low_idx + 1 : n_closed]))
-                if max_close_after_trough > fib_786:
-                    continue
+            # Strict 0.786 Close Invalidation
+            max_close_after_trough = float(np.max(closes[imp_low_idx + 1 : n_closed]))
+            if max_close_after_trough > fib_786:
+                continue
 
             deep_fvgs = find_deep_fvgs(df, imp_high_idx, imp_low_idx, "SHORT", fib_618, fib_786)
             chosen_fvg = deep_fvgs[-1] if deep_fvgs else None
@@ -403,10 +500,24 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 zone_top = fib_786
                 zone_bot = fib_618
 
-            sl_price = imp_high * 1.0025
-            tp_price = imp_low
+            # Tight structural SL just above Fib 0.786 / Order Block zone (like Screenshot 2)
+            sl_price = round(max(fib_786, zone_top) * 1.0035, 8)
+            if entry_price >= sl_price or live_price >= sl_price:
+                continue
 
-            if entry_price >= sl_price or live_price > fib_786 * 1.002:
+            prior_pivots = [p for p in pivots if p["idx"] < imp_high_idx]
+            tp_price, tp_label = _select_external_liquidity_tp(
+                direction="SHORT",
+                entry_price=entry_price,
+                sl_price=sl_price,
+                imp_extreme=imp_low,
+                ltf_pivots=prior_pivots,
+                htf_ext_levels=htf_ctx.get("ext_lows", []),
+                min_rr=min_rr,
+            )
+
+            # Never allow TP to sit near or above live price
+            if tp_price >= min(live_price * 0.995, imp_low):
                 continue
 
             best_setup = {
@@ -430,6 +541,7 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 "entry": entry_price,
                 "sl": sl_price,
                 "tp": tp_price,
+                "tp_label": tp_label,
                 "live_price": live_price,
             }
             break
@@ -437,7 +549,7 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
     return best_setup if best_setup else {"valid": False}
 def send_telegram_smc_alert(bot_token: str, chat_id: str, item: Dict[str, Any], timeframe: str) -> bool:
     """
-    Sends a formatted single-TP SMC CHoCH + BOS + Fib Golden Pocket alert to Telegram.
+    Sends a formatted External-Liquidity SMC CHoCH + BOS + Fib Golden Pocket alert to Telegram.
     """
     if not bot_token or not chat_id:
         return False
@@ -452,7 +564,7 @@ def send_telegram_smc_alert(bot_token: str, chat_id: str, item: Dict[str, Any], 
         f"• Live Price: <code>{fmt_price(item['live_price'])}</code>\n"
         f"• Entry Price: <code>{fmt_price(item['entry'])}</code>\n"
         f"• Stop Loss (SL): <code>{fmt_price(item['sl'])}</code>\n"
-        f"• Take Profit (100% Exit): <code>{fmt_price(item['tp'])}</code> (R:R 1:{item['rr']})\n"
+        f"• Take Profit ({item.get('tp_label', 'External Liquidity')}): <code>{fmt_price(item['tp'])}</code> (R:R 1:{item['rr']})\n"
         f"• Margin (Isolated): <b>${item['margin_usd']:.2f}</b> ({item['leverage']}x) | Est. Profit: <b>+${item['reward_usd']:.2f}</b> (Risk: -${item['risk_usd']:.2f})"
     )
     tg_base = "https://" + "api.telegram.org"
@@ -476,7 +588,7 @@ def analyze_smc_coin(
     leverage: int = 10,
     pivot_bars: int = 2,
     use_4h_filter: bool = True,
-    min_rr: float = 1.4,
+    min_rr: float = 2.0,
 ) -> Dict[str, Any]:
     base_empty = {
         "symbol": symbol,
@@ -489,6 +601,7 @@ def analyze_smc_coin(
         "entry": 0.0,
         "sl": 0.0,
         "tp": 0.0,
+        "tp_label": "-",
         "rr": 0.0,
         "dist_pct": 999.0,
         "margin_usd": 0.0,
@@ -506,12 +619,22 @@ def analyze_smc_coin(
             return base_empty
 
         live_price = float(df.iloc[-1]["close"])
-        smc = detect_smc_choch_bos_fib(df, pivot_bars=pivot_bars)
+        df_4h_pre = df if timeframe == "4h" else None
+        htf_ctx = get_4h_context(session, symbol, df_4h_override=df_4h_pre)
+        trend_4h = htf_ctx.get("bias", "NEUTRAL")
+
+        smc = detect_smc_choch_bos_fib(
+            df,
+            pivot_bars=pivot_bars,
+            htf_ctx=htf_ctx,
+            min_rr=min_rr,
+        )
 
         if not smc.get("valid"):
             out = dict(base_empty)
             out["status"] = "NO STRUCTURE"
-            out["entry_timing"] = "No fresh CHoCH + BOS + Fib structure on current chart."
+            out["trend_4h"] = trend_4h
+            out["entry_timing"] = "No fresh completed CHoCH + BOS + External Liquidity setup."
             out["live_price"] = live_price
             out["df"] = df
             return out
@@ -520,6 +643,7 @@ def analyze_smc_coin(
         entry = float(smc["entry"])
         sl = float(smc["sl"])
         tp = float(smc["tp"])
+        tp_label = smc.get("tp_label", "External Liquidity")
         zone_top = float(smc["zone_top"])
         zone_bot = float(smc["zone_bot"])
 
@@ -528,9 +652,6 @@ def analyze_smc_coin(
         rr = round(tp_dist_pct / max(sl_dist_pct, 1e-6), 2)
         dist_to_entry_pct = ((live_price - entry) / max(entry, 1e-12)) * 100.0
         abs_dist_pct = round(abs(dist_to_entry_pct), 2)
-
-        df_4h_pre = df if timeframe == "4h" else None
-        trend_4h = get_4h_trend_bias(session, symbol, df_4h_override=df_4h_pre)
 
         if rr < min_rr:
             out = dict(base_empty)
@@ -542,6 +663,7 @@ def analyze_smc_coin(
             out["entry"] = entry
             out["sl"] = sl
             out["tp"] = tp
+            out["tp_label"] = tp_label
             out["rr"] = rr
             out["dist_pct"] = abs_dist_pct
             out["df"] = df
@@ -558,6 +680,7 @@ def analyze_smc_coin(
                 out["entry"] = entry
                 out["sl"] = sl
                 out["tp"] = tp
+                out["tp_label"] = tp_label
                 out["rr"] = rr
                 out["dist_pct"] = abs_dist_pct
                 out["df"] = df
@@ -572,11 +695,12 @@ def analyze_smc_coin(
                 out["entry"] = entry
                 out["sl"] = sl
                 out["tp"] = tp
+                out["tp_label"] = tp_label
                 out["rr"] = rr
                 out["dist_pct"] = abs_dist_pct
                 out["df"] = df
                 return out
-        # Isolated Margin & Risk-based Position Sizing strictly for single TP
+        # Isolated Margin & Risk-based Position Sizing strictly for single External-Liquidity TP
         risk_usd = round(account_balance * (risk_pct / 100.0), 2)
         raw_position_usd = risk_usd / max(sl_dist_pct, 0.002)
         max_position_usd = account_balance * leverage * 0.90
@@ -605,7 +729,7 @@ def analyze_smc_coin(
             status = "ENTER NOW (IN ZONE)"
             entry_timing = (
                 f"CONFIRMED BOUNCE ({abs_dist_pct:.2f}% from entry): Price ({fmt_price(live_price)}) is rejecting the 0.618–0.786 Fib + FVG zone. "
-                f"Enter {direction} around {fmt_price(entry)}."
+                f"Enter {direction} around {fmt_price(entry)} targeting {tp_label} ({fmt_price(tp)})."
             )
         elif in_zone and not has_rejection:
             status = "WAIT FOR REJECTION"
@@ -617,13 +741,13 @@ def analyze_smc_coin(
             status = "LIMIT ORDER READY"
             entry_timing = (
                 f"NEAR ENTRY ({abs_dist_pct:.2f}% pullback needed): Place Buy Limit at {fmt_price(entry)} "
-                f"(0.618–0.786 Fib + Deep FVG)."
+                f"(0.618–0.786 Fib + Deep FVG) targeting {tp_label} ({fmt_price(tp)})."
             )
         elif direction == "SHORT" and live_price < zone_bot:
             status = "LIMIT ORDER READY"
             entry_timing = (
                 f"NEAR ENTRY ({abs_dist_pct:.2f}% rally needed): Place Sell Limit at {fmt_price(entry)} "
-                f"(0.618–0.786 Fib + Deep FVG)."
+                f"(0.618–0.786 Fib + Deep FVG) targeting {tp_label} ({fmt_price(tp)})."
             )
         else:
             status = "DEEP RETRACEMENT"
@@ -635,12 +759,12 @@ def analyze_smc_coin(
         score = 60
         if smc.get("fvg") is not None:
             score += 18 if smc["fvg"].get("overlaps_gp") else 10
-        if rr >= 2.5:
-            score += 14
-        elif rr >= 1.8:
-            score += 9
-        elif rr >= 1.4:
-            score += 5
+        if rr >= 3.5:
+            score += 16
+        elif rr >= 2.5:
+            score += 12
+        elif rr >= 2.0:
+            score += 8
         if in_zone and has_rejection:
             score += 10
         elif abs_dist_pct <= 1.5:
@@ -657,6 +781,7 @@ def analyze_smc_coin(
             "entry": entry,
             "sl": sl,
             "tp": tp,
+            "tp_label": tp_label,
             "rr": rr,
             "dist_pct": abs_dist_pct,
             "margin_usd": margin_usd,
@@ -686,7 +811,7 @@ def run_smc_scanner(
     leverage: int = 10,
     pivot_bars: int = 2,
     use_4h_filter: bool = True,
-    min_rr: float = 1.4,
+    min_rr: float = 2.0,
 ) -> List[Dict[str, Any]]:
     session = make_session()
     results: List[Dict[str, Any]] = []
