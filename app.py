@@ -4,7 +4,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from engine import DEFAULT_SMC_COINS, run_smc_scanner, send_telegram_smc_alert
+from engine import DEFAULT_SMC_COINS, fmt_price, run_smc_scanner, send_telegram_smc_alert
 
 PKT_TZ = ZoneInfo("Asia/Karachi")
 
@@ -25,6 +25,30 @@ st.markdown(
         padding: 14px 16px;
         margin-bottom: 10px;
         color: #ffffff;
+    }
+    .metric-box {
+        background: #f8fafc;
+        border: 1px solid #e2e8f0;
+        border-radius: 8px;
+        padding: 10px 12px;
+    }
+    .metric-lbl {
+        font-size: 0.78rem;
+        color: #475569;
+        font-weight: 600;
+        margin-bottom: 2px;
+    }
+    .metric-val {
+        font-size: 1.15rem;
+        color: #0f172a;
+        font-weight: 800;
+        font-variant-numeric: tabular-nums;
+        word-break: break-all;
+    }
+    .metric-sub {
+        font-size: 0.76rem;
+        font-weight: 700;
+        margin-top: 2px;
     }
     .badge-now {
         background: #065f46; color: #6ee7b7; padding: 3px 9px;
@@ -98,7 +122,6 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
     entry = float(smc["entry"])
     sl = float(smc["sl"])
     tp = float(smc["tp"])
-    tp2 = float(smc["tp2"])
     fib_618 = float(smc["fib_618"])
     fib_786 = float(smc["fib_786"])
     choch_lvl = float(smc["choch_level"])
@@ -146,7 +169,7 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
         line_dash="dash",
         line_color="#a855f7",
         line_width=1.4,
-        annotation_text=f"CHoCH ({choch_lvl:.5g})",
+        annotation_text=f"CHoCH ({fmt_price(choch_lvl)})",
         annotation_position="bottom left",
     )
     fig.add_hline(
@@ -154,11 +177,11 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
         line_dash="dash",
         line_color="#38bdf8",
         line_width=1.4,
-        annotation_text=f"BOS ({bos_lvl:.5g})",
+        annotation_text=f"BOS ({fmt_price(bos_lvl)})",
         annotation_position="top left",
     )
 
-    # Shaded GREEN Reward Zone (Entry -> TP) & RED Risk Zone (Entry -> SL)
+    # Shaded GREEN Reward Zone (Entry -> Single TP) & RED Risk Zone (Entry -> SL)
     fig.add_shape(
         type="rect",
         x0=t_last,
@@ -179,10 +202,9 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
     )
 
     for lvl, label, clr in [
-        (entry, f"ENTRY {entry:.5g}", "#facc15"),
-        (sl, f"SL {sl:.5g}", "#f87171"),
-        (tp, f"TP1 {tp:.5g}", "#34d399"),
-        (tp2, f"TP2 {tp2:.5g}", "#6ee7b7"),
+        (entry, f"ENTRY {fmt_price(entry)}", "#facc15"),
+        (sl, f"SL {fmt_price(sl)}", "#f87171"),
+        (tp, f"TP (100%) {fmt_price(tp)}", "#34d399"),
     ]:
         fig.add_shape(
             type="line",
@@ -190,7 +212,7 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
             x1=t_future_end,
             y0=lvl,
             y1=lvl,
-            line=dict(color=clr, width=2 if "ENTRY" in label else 1.5, dash="solid" if "ENTRY" in label else "dot"),
+            line=dict(color=clr, width=2 if "ENTRY" in label else 1.6, dash="solid" if "ENTRY" in label else "dot"),
         )
         fig.add_annotation(
             x=t_future_end,
@@ -243,16 +265,29 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
     fig.update_layout(
         template="plotly_dark",
         height=540,
-        margin=dict(l=12, r=95, t=42, b=18),
+        margin=dict(l=12, r=110, t=42, b=18),
         xaxis_rangeslider_visible=False,
         title=f"{item['symbol']} ({timeframe}) — {direction} | {item['status']} | 4H: {item.get('trend_4h', '-')} | R:R 1:{item['rr']}",
         legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
     )
     return fig
+def _render_metric_box(col, label: str, value: str, sub: str = "", sub_color: str = "#475569") -> None:
+    sub_html = f'<div class="metric-sub" style="color:{sub_color};">{sub}</div>' if sub else ""
+    col.markdown(
+        f"""
+        <div class="metric-box">
+            <div class="metric-lbl">{label}</div>
+            <div class="metric-val">{value}</div>
+            {sub_html}
+        </div>
+        """,
+        unsafe_allow_html=True,
+    )
+
 def main() -> None:
     now_pkt = datetime.now(PKT_TZ).strftime("%I:%M:%S %p PKT")
     st.title("📐 SMC Trading Bot — CHoCH + BOS + Fib (0.618–0.786) & Deep FVG")
-    st.caption(f"Live Structure & Limit-Zone Scanner • Updated {now_pkt}")
+    st.caption(f"Single-TP Structure & Limit-Zone Scanner • Updated {now_pkt}")
 
     secret_token, secret_chat_id = _get_telegram_secrets()
 
@@ -284,9 +319,14 @@ def main() -> None:
             "Minimum Risk : Reward (1 : X)",
             min_value=1.0,
             max_value=4.0,
-            value=2.0,
-            step=0.2,
-            help="Hides low-R:R setups below your minimum target ratio.",
+            value=1.4,
+            step=0.1,
+            help="Default 1.4 unlocks clean single-TP Golden Pocket trades.",
+        )
+        only_top_one = st.checkbox(
+            "Focus on #1 Highest-Score Signal Only",
+            value=True,
+            help="Displays and alerts only the single highest-scoring qualified setup.",
         )
 
         st.subheader("💰 Risk, Margin & Leverage")
@@ -327,16 +367,16 @@ def main() -> None:
                 "status": "ENTER NOW (IN ZONE)",
                 "trend_4h": "BULLISH",
                 "score": 92,
-                "entry_timing": "Test alert from SMC CHoCH + BOS + Fib Bot.",
+                "entry_timing": "Test alert from Single-TP SMC CHoCH + BOS + Fib Bot.",
                 "live_price": 95000.0,
                 "entry": 94850.0,
                 "sl": 93900.0,
                 "tp": 97200.0,
-                "tp2": 98100.0,
                 "rr": 2.47,
                 "margin_usd": 100.0,
                 "leverage": leverage,
                 "risk_usd": 10.0,
+                "reward_usd": 24.70,
             }
             if send_telegram_smc_alert(tg_token, tg_chat_id, sample, timeframe):
                 st.success("Telegram test alert sent!")
@@ -378,11 +418,15 @@ def main() -> None:
     active_tf = st.session_state.get("smc_tf", timeframe)
 
     valid_setups = [r for r in results if r.get("smc") and r["smc"].get("valid")]
+    # Rank strictly by Score first, then R:R so the #1 highest-scoring qualified signal is picked
+    valid_setups.sort(key=lambda r: (-r.get("score", 0), -r.get("rr", 0)))
+
+    display_setups = valid_setups[:1] if (only_top_one and valid_setups) else valid_setups
     in_zone_count = sum(1 for r in valid_setups if r.get("status") == "ENTER NOW (IN ZONE)")
     limit_count = sum(1 for r in valid_setups if r.get("status") == "LIMIT ORDER READY")
 
     # ---------------- AUTOMATIC TELEGRAM ALERT DISPATCH ----------------
-    if enable_tg and tg_token and tg_chat_id and valid_setups:
+    if enable_tg and tg_token and tg_chat_id and display_setups:
         sent_keys = st.session_state.setdefault("tg_sent_keys", set())
         allowed_statuses = (
             {"ENTER NOW (IN ZONE)"}
@@ -390,7 +434,7 @@ def main() -> None:
             else {"ENTER NOW (IN ZONE)", "LIMIT ORDER READY"}
         )
         newly_sent = []
-        for item in valid_setups:
+        for item in display_setups:
             if item.get("status") in allowed_statuses:
                 alert_key = f"{item['symbol']}_{active_tf}_{item['side']}_{item['status']}_{round(item['entry'], 6)}"
                 if alert_key not in sent_keys:
@@ -403,22 +447,26 @@ def main() -> None:
     # ---------------- TOP SUMMARY METRICS ----------------
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Pairs Scanned", len(results))
-    m2.metric("Filtered Valid Setups", len(valid_setups))
+    m2.metric("Qualified Setups", len(valid_setups))
     m3.metric("Enter Now (In Zone)", in_zone_count)
-    m4.metric("Limit Orders Ready", limit_count)
-
+    m4.metric("Top Pick Score", f"{display_setups[0]['score']}/100" if display_setups else "-")
     st.divider()
 
-    if not valid_setups:
+    if not display_setups:
         st.info(
             f"No CHoCH + BOS + Fib setups passed your filters on **{active_tf}** "
             f"(4H Trend Filter: **{'ON' if use_4h_filter else 'OFF'}**, Min R:R: **1:{min_rr}**). "
             "Check 'Show filtered / no-structure coins in table' below to see which setups were filtered out."
         )
     else:
-        st.subheader("🎯 Actionable SMC Trade Plans & Entry Timing")
+        header_title = (
+            "🏆 #1 Highest-Scoring Qualified Signal (Single-TP Trade Plan)"
+            if only_top_one
+            else "🎯 Actionable SMC Trade Plans (Single-TP)"
+        )
+        st.subheader(header_title)
 
-        for item in valid_setups:
+        for item in display_setups:
             status = item.get("status", "-")
             if status == "ENTER NOW (IN ZONE)":
                 badge_cls = "badge-now"
@@ -444,7 +492,7 @@ def main() -> None:
                             &nbsp;|&nbsp; <code style="color:#93c5fd; background:#1f2937; padding:2px 6px; border-radius:4px;">{item.get('fvg_status', '-')}</code>
                         </span>
                     </div>
-                    <p style="margin:8px 0 2px 0; color:#f3f4f6; font-size:0.96rem;">
+                    <p style="margin:8px 0 2px 0; color:#f3f4f6; font-size:0.95rem;">
                         ⏰ <strong style="color:#ffffff;">When to Enter:</strong> {item.get('entry_timing', '')}
                     </p>
                 </div>
@@ -453,19 +501,23 @@ def main() -> None:
             )
 
             c1, c2, c3, c4, c5, c6 = st.columns(6)
-            c1.metric("Live Price", f"{item['live_price']:.5g}")
-            c2.metric("Entry Price", f"{item['entry']:.5g}")
-            c3.metric("Stop Loss (SL)", f"{item['sl']:.5g}")
-            c4.metric("Take Profit (TP1)", f"{item['tp']:.5g}", delta=f"R:R 1:{item['rr']}")
-            c5.metric("Margin Required", f"${item['margin_usd']:.2f}", delta=f"{item['leverage']}x Lev")
-            c6.metric("Est. Profit / Risk", f"+${item['reward_usd']:.2f}", delta=f"-${item['risk_usd']:.2f} risk")
+            _render_metric_box(c1, "Live Price", fmt_price(item["live_price"]), "Current Market")
+            _render_metric_box(c2, "Entry Price", fmt_price(item["entry"]), "0.618–0.786 Zone", "#0369a1")
+            _render_metric_box(c3, "Stop Loss (SL)", fmt_price(item["sl"]), "Structural Invalidation", "#dc2626")
+            _render_metric_box(c4, "Take Profit (100%)", fmt_price(item["tp"]), f"R:R 1:{item['rr']}", "#059669")
+            _render_metric_box(c5, "Margin Required", f"${item['margin_usd']:.2f}", f"{item['leverage']}x Leverage")
+            _render_metric_box(c6, "Est. Profit / Risk", f"+${item['reward_usd']:.2f}", f"-${item['risk_usd']:.2f} max risk", "#059669")
+
         st.divider()
 
         # ---------------- INTERACTIVE CHART WITH GREEN TP & RED SL ZONES ----------------
         st.subheader("📊 SMC Structure, Golden Pocket & Projected Next-Candle Chart")
-        chart_symbols = [r["symbol"] for r in valid_setups]
-        selected_sym = st.selectbox("Select Setup to Visualize", options=chart_symbols, index=0)
-        chosen_item = next(r for r in valid_setups if r["symbol"] == selected_sym)
+        if len(display_setups) > 1:
+            chart_symbols = [r["symbol"] for r in display_setups]
+            selected_sym = st.selectbox("Select Setup to Visualize", options=chart_symbols, index=0)
+            chosen_item = next(r for r in display_setups if r["symbol"] == selected_sym)
+        else:
+            chosen_item = display_setups[0]
 
         fig = build_smc_chart(chosen_item, active_tf)
         st.plotly_chart(fig, use_container_width=True)
@@ -474,16 +526,15 @@ def main() -> None:
             smc = chosen_item["smc"]
             lvl_df = pd.DataFrame(
                 [
-                    {"Level": "CHoCH (Change of Character)", "Price": f"{smc['choch_level']:.6g}"},
-                    {"Level": "BOS (Break of Structure)", "Price": f"{smc['bos_level']:.6g}"},
-                    {"Level": "Fib 0.500 Equilibrium", "Price": f"{smc['fib_500']:.6g}"},
-                    {"Level": "Fib 0.618 Golden Pocket Top", "Price": f"{smc['fib_618']:.6g}"},
-                    {"Level": "Fib 0.705 OTE Midpoint", "Price": f"{smc['fib_705']:.6g}"},
-                    {"Level": "Fib 0.786 Deep Discount", "Price": f"{smc['fib_786']:.6g}"},
-                    {"Level": "Calculated Entry Price", "Price": f"{chosen_item['entry']:.6g}"},
-                    {"Level": "Structural Stop Loss (SL)", "Price": f"{chosen_item['sl']:.6g}"},
-                    {"Level": "Target 1 (TP1 - Swing High/Low)", "Price": f"{chosen_item['tp']:.6g}"},
-                    {"Level": "Target 2 (TP2 - -0.272 Fib Ext)", "Price": f"{chosen_item['tp2']:.6g}"},
+                    {"Level": "CHoCH (Change of Character)", "Price": fmt_price(smc["choch_level"])},
+                    {"Level": "BOS (Break of Structure)", "Price": fmt_price(smc["bos_level"])},
+                    {"Level": "Fib 0.500 Equilibrium", "Price": fmt_price(smc["fib_500"])},
+                    {"Level": "Fib 0.618 Golden Pocket Top", "Price": fmt_price(smc["fib_618"])},
+                    {"Level": "Fib 0.705 OTE Midpoint", "Price": fmt_price(smc["fib_705"])},
+                    {"Level": "Fib 0.786 Deep Discount", "Price": fmt_price(smc["fib_786"])},
+                    {"Level": "Calculated Entry Price", "Price": fmt_price(chosen_item["entry"])},
+                    {"Level": "Structural Stop Loss (SL)", "Price": fmt_price(chosen_item["sl"])},
+                    {"Level": "Single Take Profit (100% Exit)", "Price": fmt_price(chosen_item["tp"])},
                 ]
             )
             st.table(lvl_df)
@@ -498,12 +549,12 @@ def main() -> None:
                 "Status": r.get("status", "-"),
                 "Side": r.get("side", "-"),
                 "4H Trend": r.get("trend_4h", "-"),
-                "Live Price": round(r["live_price"], 6) if r.get("live_price") else None,
-                "Entry Price": round(r["entry"], 6) if r.get("entry") else None,
-                "Stop Loss": round(r["sl"], 6) if r.get("sl") else None,
-                "Take Profit": round(r["tp"], 6) if r.get("tp") else None,
+                "Live Price": fmt_price(r["live_price"]) if r.get("live_price") else "-",
+                "Entry Price": fmt_price(r["entry"]) if r.get("entry") else "-",
+                "Stop Loss": fmt_price(r["sl"]) if r.get("sl") else "-",
+                "Take Profit": fmt_price(r["tp"]) if r.get("tp") else "-",
                 "R:R": f"1:{r['rr']}" if r.get("rr") else "-",
-                "Margin ($)": r.get("margin_usd") if r.get("margin_usd") else None,
+                "Margin ($)": f"${r['margin_usd']:.2f}" if r.get("margin_usd") else "-",
                 "Leverage": f"{r.get('leverage', leverage)}x",
                 "Zone Type": r.get("fvg_status", "-"),
                 "Score": r.get("score", 0),
