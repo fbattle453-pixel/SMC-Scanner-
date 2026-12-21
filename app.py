@@ -4,9 +4,17 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from engine import DEFAULT_SMC_COINS, run_smc_scanner
+import engine
 
 PKT_TZ = ZoneInfo("Asia/Karachi")
+
+EXPANDED_SMC_COINS = [
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT",
+    "ADAUSDT", "AVAXUSDT", "SUIUSDT", "LINKUSDT", "LTCUSDT", "DOTUSDT",
+    "PEPEUSDT", "SHIBUSDT", "WIFUSDT", "ARBUSDT", "OPUSDT", "NEARUSDT",
+    "APTUSDT", "INJUSDT", "RENDERUSDT", "FETUSDT", "TONUSDT", "ATOMUSDT",
+    "UNIUSDT", "FILUSDT", "TIAUSDT", "SEIUSDT", "JUPUSDT", "AAVEUSDT",
+]
 
 st.set_page_config(
     page_title="SMC CHoCH + BOS + Fib Bot",
@@ -42,7 +50,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-
 def _tf_delta(tf: str) -> timedelta:
     return {
         "15m": timedelta(minutes=15),
@@ -50,7 +57,6 @@ def _tf_delta(tf: str) -> timedelta:
         "4h": timedelta(hours=4),
         "1d": timedelta(days=1),
     }.get(tf, timedelta(hours=1))
-
 
 def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
     """
@@ -216,7 +222,6 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
         path_x = [t_last, t_future_1, t_future_mid, t_future_end]
         path_y = [live_price, next_close, entry, tp]
 
-    # Projected Next Candle (Ghost Candle)
     nc_high = max(next_open, next_close) * 1.0015
     nc_low = min(next_open, next_close) * 0.9985
     fig.add_trace(
@@ -267,6 +272,14 @@ def main() -> None:
             help="1H and 4H produce cleaner CHoCH + BOS structures with fewer fakeouts.",
         )
 
+        pivot_mode = st.selectbox(
+            "Pivot Sensitivity (Swing Detection)",
+            options=["2 (Fast / Intraday)", "3 (Strict / Swing)"],
+            index=0,
+            help="2-bar fractal pivots catch fresher intraday CHoCH + BOS structures faster.",
+        )
+        pivot_bars = 2 if pivot_mode.startswith("2") else 3
+
         st.subheader("💰 Risk, Margin & Leverage")
         account_balance = st.number_input(
             "Account Balance ($ USDT)",
@@ -288,11 +301,11 @@ def main() -> None:
             value=10,
         )
 
-        st.subheader("🪙 Pairs to Scan")
+        st.subheader("🪙 Top 30 Liquid Pairs")
         custom_coins_raw = st.text_area(
             "Symbols (comma-separated)",
-            value=", ".join(DEFAULT_SMC_COINS),
-            height=110,
+            value=", ".join(EXPANDED_SMC_COINS),
+            height=130,
         )
         coins = [
             c.strip().upper()
@@ -300,14 +313,26 @@ def main() -> None:
             if c.strip()
         ]
         if not coins:
-            coins = DEFAULT_SMC_COINS
+            coins = EXPANDED_SMC_COINS
 
         show_all = st.checkbox("Show coins with no active structure", value=False)
         scan_clicked = st.button("🔍 Scan SMC Structures", type="primary", use_container_width=True)
 
-    if "smc_results" not in st.session_state or scan_clicked:
-        with st.spinner(f"Scanning {len(coins)} pairs on {timeframe} for CHoCH + BOS + Fib 0.618–0.786..."):
-            st.session_state["smc_results"] = run_smc_scanner(
+    # Apply chosen pivot sensitivity dynamically to engine's pivot finder
+    _orig_find_pivots = engine.find_fractal_pivots
+    engine.find_fractal_pivots = lambda df, left=pivot_bars, right=pivot_bars: _orig_find_pivots(
+        df, left=pivot_bars, right=pivot_bars
+    )
+
+    if (
+        "smc_results" not in st.session_state
+        or st.session_state.get("smc_pivot") != pivot_bars
+        or scan_clicked
+    ):
+        with st.spinner(
+            f"Scanning {len(coins)} pairs on {timeframe} (Pivot={pivot_bars}) for CHoCH + BOS + Fib 0.618–0.786..."
+        ):
+            st.session_state["smc_results"] = engine.run_smc_scanner(
                 coins=coins,
                 timeframe=timeframe,
                 account_balance=float(account_balance),
@@ -315,13 +340,14 @@ def main() -> None:
                 leverage=int(leverage),
             )
             st.session_state["smc_tf"] = timeframe
+            st.session_state["smc_pivot"] = pivot_bars
 
     results = st.session_state.get("smc_results", [])
     active_tf = st.session_state.get("smc_tf", timeframe)
 
     valid_setups = [r for r in results if r.get("smc") and r["smc"].get("valid")]
-    in_zone_count = sum(1 for r in valid_setups if r["status"] == "ENTER NOW (IN ZONE)")
-    limit_count = sum(1 for r in valid_setups if r["status"] == "LIMIT ORDER READY")
+    in_zone_count = sum(1 for r in valid_setups if r.get("status") == "ENTER NOW (IN ZONE)")
+    limit_count = sum(1 for r in valid_setups if r.get("status") == "LIMIT ORDER READY")
 
     # ---------------- TOP SUMMARY METRICS ----------------
     m1, m2, m3, m4 = st.columns(4)
@@ -335,13 +361,13 @@ def main() -> None:
     if not valid_setups:
         st.info(
             f"No completed CHoCH + BOS + Fib (0.618–0.786) setups found on **{active_tf}** right now. "
-            "Try switching the timeframe in the sidebar (`15m`, `1h`, or `4h`) or adding more pairs."
+            "Try switching the timeframe in the sidebar (`15m`, `1h`, or `4h`) and clicking **Scan SMC Structures**."
         )
     else:
         st.subheader("🎯 Actionable SMC Trade Plans & Entry Timing")
 
         for item in valid_setups:
-            status = item["status"]
+            status = item.get("status", "-")
             if status == "ENTER NOW (IN ZONE)":
                 badge_cls = "badge-now"
             elif status == "LIMIT ORDER READY":
@@ -349,20 +375,20 @@ def main() -> None:
             else:
                 badge_cls = "badge-deep"
 
-            side_emoji = "🟢 LONG" if item["side"] == "LONG" else "🔴 SHORT"
+            side_emoji = "🟢 LONG" if item.get("side") == "LONG" else "🔴 SHORT"
 
             st.markdown(
                 f"""
                 <div class="smc-card">
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
-                        <span style="font-size:1.15rem; font-weight:800;">{item['symbol']} &nbsp;|&nbsp; {side_emoji}</span>
+                        <span style="font-size:1.15rem; font-weight:800;">{item.get('symbol')} &nbsp;|&nbsp; {side_emoji}</span>
                         <span>
                             <span class="{badge_cls}">{status}</span>
-                            &nbsp; <strong>Score: {item['score']}/100</strong> &nbsp;|&nbsp; <code>{item['fvg_status']}</code>
+                            &nbsp; <strong>Score: {item.get('score', 0)}/100</strong> &nbsp;|&nbsp; <code>{item.get('fvg_status', '-')}</code>
                         </span>
                     </div>
                     <p style="margin:8px 0 2px 0; color:#e5e7eb; font-size:0.96rem;">
-                        ⏰ <strong>When to Enter:</strong> {item['entry_timing']}
+                        ⏰ <strong>When to Enter:</strong> {item.get('entry_timing', '')}
                     </p>
                 </div>
                 """,
@@ -412,24 +438,23 @@ def main() -> None:
     df_table = pd.DataFrame(
         [
             {
-                "Symbol": r["symbol"],
-                "Status": r["status"],
-                "Side": r["side"],
-                "Live Price": round(r["live_price"], 6),
-                "Entry Price": round(r["entry"], 6) if r["entry"] else None,
-                "Stop Loss": round(r["sl"], 6) if r["sl"] else None,
-                "Take Profit": round(r["tp"], 6) if r["tp"] else None,
-                "R:R": f"1:{r['rr']}" if r["rr"] else "-",
-                "Margin ($)": r["margin_usd"] if r["margin_usd"] else None,
-                "Leverage": f"{r['leverage']}x",
-                "Zone Type": r["fvg_status"],
-                "Score": r["score"],
+                "Symbol": r.get("symbol", "-"),
+                "Status": r.get("status", "-"),
+                "Side": r.get("side", "-"),
+                "Live Price": round(r["live_price"], 6) if r.get("live_price") else None,
+                "Entry Price": round(r["entry"], 6) if r.get("entry") else None,
+                "Stop Loss": round(r["sl"], 6) if r.get("sl") else None,
+                "Take Profit": round(r["tp"], 6) if r.get("tp") else None,
+                "R:R": f"1:{r['rr']}" if r.get("rr") else "-",
+                "Margin ($)": r.get("margin_usd") if r.get("margin_usd") else None,
+                "Leverage": f"{r.get('leverage', leverage)}x",
+                "Zone Type": r.get("fvg_status", "-"),
+                "Score": r.get("score", 0),
             }
             for r in table_rows
         ]
     )
     st.dataframe(df_table, use_container_width=True, hide_index=True)
-
 
 if __name__ == "__main__":
     main()
