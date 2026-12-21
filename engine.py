@@ -443,7 +443,9 @@ def send_telegram_smc_alert(bot_token: str, chat_id: str, item: Dict[str, Any], 
         f"• TP2: <code>{item['tp2']:.6g}</code>\n"
         f"• Margin: <b>${item['margin_usd']:.2f}</b> ({item['leverage']}x) | Risk: <b>${item['risk_usd']:.2f}</b>"
     )
-    url = f"https://telegram.org{bot_token.strip()}/sendMessage"
+        tg_base = "https://" + "api.telegram.org"
+    url = f"{tg_base}/bot{bot_token.strip()}/sendMessage"
+
     try:
         r = requests.post(
             url,
