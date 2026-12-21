@@ -1,7 +1,6 @@
-from datetime import datetime
-from zoneinfo import ZoneInfo
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from typing import Dict, List, Optional, Tuple, Any
+from typing import Dict, List, Optional, Any
+from zoneinfo import ZoneInfo
 
 import numpy as np
 import pandas as pd
@@ -9,10 +8,11 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
-BINANCE_FAPI_BASE = "https://fapi." + "binance.com"
-BYBIT_API_BASE = "https://api." + "bybit.com"
-MEXC_CONTRACT_BASE = "https://contract." + "mexc.com"
 PKT_TZ = ZoneInfo("Asia/Karachi")
+
+OKX_CANDLES_URL = "https://www." + "https://okx.com"
+GATE_CANDLES_URL = "https://api." + "gateio.ws/api/v4/futures/usdt/candlesticks"
+MEXC_KLINES_URL = "https://api." + "https://mexc.com"
 
 DEFAULT_SMC_COINS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT",
@@ -22,8 +22,6 @@ DEFAULT_SMC_COINS = [
     "UNIUSDT", "FILUSDT", "TIAUSDT", "SEIUSDT", "JUPUSDT", "AAVEUSDT",
 ]
 
-
-
 def make_session() -> requests.Session:
     session = requests.Session()
     retry = Retry(
@@ -32,52 +30,31 @@ def make_session() -> requests.Session:
         status_forcelist=(429, 500, 502, 503, 504),
         allowed_methods=("GET",),
     )
-    adapter = HTTPAdapter(max_retries=retry, pool_connections=32, pool_maxsize=32)
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=16)
     session.mount("https://", adapter)
     session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Bot/1.0"})
     return session
 
-
-def _to_mexc_symbol(symbol: str) -> str:
-    return symbol[:-4] + "_USDT" if symbol.endswith("USDT") else symbol
-
-
 def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", limit: int = 200) -> pd.DataFrame:
-    # 1. Binance Futures
-    try:
-        r = session.get(
-            f"{BINANCE_FAPI_BASE}/fapi/v1/klines",
-            params={"symbol": symbol, "interval": interval, "limit": limit},
-            timeout=5,
-        )
-        if r.status_code == 200:
-            raw = r.json()
-            if isinstance(raw, list) and len(raw) >= 60:
-                cols = [
-                    "open_time", "open", "high", "low", "close", "volume",
-                    "close_time", "quote_vol", "trades", "taker_buy_base", "taker_buy_quote", "ignore",
-                ]
-                df = pd.DataFrame(raw, columns=cols)
-                for c in ["open", "high", "low", "close", "volume"]:
-                    df[c] = df[c].astype(float)
-                df["open_time"] = pd.to_datetime(df["open_time"], unit="ms", utc=True).dt.tz_convert(PKT_TZ)
-                return df[["open_time", "open", "high", "low", "close", "volume"]]
-    except Exception:
-        pass
+    base_coin = symbol[:-4] if symbol.endswith("USDT") else symbol
 
-    # 2. Bybit V5 Linear Perpetual Fallback
-    bybit_map = {"15m": "15", "1h": "60", "4h": "240", "1d": "D"}
+    # 1. OKX Perpetual Swap Public API (Works globally on Streamlit Cloud)
+    okx_map = {"15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}
+    okx_inst = f"{base_coin}-USDT-SWAP"
     try:
         r = session.get(
-            f"{BYBIT_API_BASE}/v5/market/kline",
-            params={"category": "linear", "symbol": symbol, "interval": bybit_map[interval], "limit": limit},
+            OKX_CANDLES_URL,
+            params={"instId": okx_inst, "bar": okx_map.get(interval, "1H"), "limit": str(min(limit, 300))},
             timeout=6,
         )
         if r.status_code == 200:
-            rows = r.json().get("result", {}).get("list", [])
+            rows = r.json().get("data", [])
             if len(rows) >= 60:
                 rows = list(reversed(rows))
-                df = pd.DataFrame(rows, columns=["open_time", "open", "high", "low", "close", "volume", "quote_vol"])
+                df = pd.DataFrame(
+                    rows,
+                    columns=["open_time", "open", "high", "low", "close", "volume", "volCcy", "volCcyQuote", "confirm"],
+                )
                 for c in ["open", "high", "low", "close", "volume"]:
                     df[c] = df[c].astype(float)
                 df["open_time"] = pd.to_datetime(df["open_time"].astype(np.int64), unit="ms", utc=True).dt.tz_convert(PKT_TZ)
@@ -85,33 +62,55 @@ def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", l
     except Exception:
         pass
 
-    # 3. MEXC Futures Fallback
-    mexc_map = {"15m": "Min15", "1h": "Hour1", "4h": "Hour4", "1d": "Day1"}
-    mexc_sym = _to_mexc_symbol(symbol)
-    r = session.get(
-        f"{MEXC_CONTRACT_BASE}/api/v1/contract/kline/{mexc_sym}",
-        params={"interval": mexc_map[interval]},
-        timeout=7,
-    )
-    r.raise_for_status()
-    data = r.json().get("data", {})
-    times = data.get("time", [])
-    if not times:
-        return pd.DataFrame()
-    df = pd.DataFrame({
-        "open_time": pd.to_datetime(times[-limit:], unit="s", utc=True).tz_convert(PKT_TZ),
-        "open": [float(x) for x in data["open"][-limit:]],
-        "high": [float(x) for x in data["high"][-limit:]],
-        "low": [float(x) for x in data["low"][-limit:]],
-        "close": [float(x) for x in data["close"][-limit:]],
-        "volume": [float(x) for x in data["vol"][-limit:]],
-    })
-    return df
+    # 2. Gate.io Futures Public API Fallback
+    gate_contract = f"{base_coin}_USDT"
+    try:
+        r = session.get(
+            GATE_CANDLES_URL,
+            params={"contract": gate_contract, "interval": interval, "limit": min(limit, 200)},
+            timeout=6,
+        )
+        if r.status_code == 200:
+            rows = r.json()
+            if isinstance(rows, list) and len(rows) >= 60:
+                df = pd.DataFrame(rows)
+                df["open_time"] = pd.to_datetime(df["t"].astype(np.int64), unit="s", utc=True).dt.tz_convert(PKT_TZ)
+                df["open"] = df["o"].astype(float)
+                df["high"] = df["h"].astype(float)
+                df["low"] = df["l"].astype(float)
+                df["close"] = df["c"].astype(float)
+                df["volume"] = df["v"].astype(float)
+                return df[["open_time", "open", "high", "low", "close", "volume"]]
+    except Exception:
+        pass
 
+    # 3. MEXC Public API Fallback
+    mexc_map = {"15m": "15m", "1h": "60m", "4h": "4h", "1d": "1d"}
+    try:
+        r = session.get(
+            MEXC_KLINES_URL,
+            params={"symbol": symbol, "interval": mexc_map.get(interval, "60m"), "limit": min(limit, 200)},
+            timeout=6,
+        )
+        if r.status_code == 200:
+            raw = r.json()
+            if isinstance(raw, list) and len(raw) >= 60:
+                df = pd.DataFrame(
+                    raw,
+                    columns=["open_time", "open", "high", "low", "close", "volume", "close_time", "quote_vol"],
+                )
+                for c in ["open", "high", "low", "close", "volume"]:
+                    df[c] = df[c].astype(float)
+                df["open_time"] = pd.to_datetime(df["open_time"].astype(np.int64), unit="ms", utc=True).dt.tz_convert(PKT_TZ)
+                return df[["open_time", "open", "high", "low", "close", "volume"]]
+    except Exception:
+        pass
 
-def find_fractal_pivots(df: pd.DataFrame, left: int = 3, right: int = 3) -> List[Dict[str, Any]]:
+    return pd.DataFrame()
+def find_fractal_pivots(df: pd.DataFrame, left: int = 2, right: int = 2) -> List[Dict[str, Any]]:
     """
     Identifies confirmed fractal swing highs and swing lows on closed candles.
+    Defaults to 2-bar pivots for faster intraday CHoCH + BOS structure detection.
     """
     pivots: List[Dict[str, Any]] = []
     highs = df["high"].values
@@ -139,6 +138,8 @@ def find_fractal_pivots(df: pd.DataFrame, left: int = 3, right: int = 3) -> List
         else:
             cleaned.append(p)
     return cleaned
+
+
 def find_deep_fvgs(
     df: pd.DataFrame,
     start_idx: int,
@@ -188,8 +189,6 @@ def find_deep_fvgs(
                         "overlaps_gp": overlaps_gp,
                     })
     return fvgs
-
-
 def detect_smc_choch_bos_fib(df: pd.DataFrame) -> Dict[str, Any]:
     """
     Detects Bullish or Bearish CHoCH -> BOS -> Fibonacci 0.618-0.786 Golden Pocket
@@ -407,6 +406,7 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame) -> Dict[str, Any]:
             break
 
     return best_setup if best_setup else {"valid": False}
+
 def analyze_smc_coin(
     session: requests.Session,
     symbol: str,
@@ -418,7 +418,27 @@ def analyze_smc_coin(
     try:
         df = fetch_klines(session, symbol, interval=timeframe, limit=180)
         if df.empty or len(df) < 70:
-            return {"symbol": symbol, "status": "NO DATA", "score": 0, "df": pd.DataFrame(), "smc": {}}
+            return {
+                "symbol": symbol,
+                "status": "NO DATA",
+                "side": "-",
+                "entry_timing": "Exchange data unavailable.",
+                "score": 0,
+                "live_price": 0.0,
+                "entry": 0.0,
+                "sl": 0.0,
+                "tp": 0.0,
+                "tp2": 0.0,
+                "rr": 0.0,
+                "margin_usd": 0.0,
+                "position_usd": 0.0,
+                "risk_usd": 0.0,
+                "reward_usd": 0.0,
+                "leverage": leverage,
+                "fvg_status": "-",
+                "df": pd.DataFrame(),
+                "smc": {},
+            }
 
         smc = detect_smc_choch_bos_fib(df)
         live_price = float(df.iloc[-1]["close"])
@@ -526,7 +546,11 @@ def analyze_smc_coin(
             "risk_usd": actual_risk_usd,
             "reward_usd": reward_usd,
             "leverage": leverage,
-            "fvg_status": "Deep FVG + Fib Overlap" if (smc.get("fvg") and smc["fvg"].get("overlaps_gp")) else ("Deep FVG" if smc.get("fvg") else "Fib 0.618 Pocket"),
+            "fvg_status": (
+                "Deep FVG + Fib Overlap"
+                if (smc.get("fvg") and smc["fvg"].get("overlaps_gp"))
+                else ("Deep FVG" if smc.get("fvg") else "Fib 0.618 Pocket")
+            ),
             "df": df,
             "smc": smc,
         }
@@ -564,7 +588,7 @@ def run_smc_scanner(
     session = make_session()
     results: List[Dict[str, Any]] = []
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         futures = {
             pool.submit(
                 analyze_smc_coin,
