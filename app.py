@@ -67,6 +67,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
 def _tf_delta(tf: str) -> timedelta:
     return {
         "15m": timedelta(minutes=15),
@@ -74,6 +75,7 @@ def _tf_delta(tf: str) -> timedelta:
         "4h": timedelta(hours=4),
         "1d": timedelta(days=1),
     }.get(tf, timedelta(hours=1))
+
 
 def _get_telegram_secrets() -> tuple[str, str]:
     token = ""
@@ -84,6 +86,7 @@ def _get_telegram_secrets() -> tuple[str, str]:
     except Exception:
         pass
     return token, chat_id
+
 
 def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
     df: pd.DataFrame = item["df"].tail(95).copy().reset_index(drop=True)
@@ -264,11 +267,14 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
 
     fig.update_layout(
         template="plotly_dark",
-        height=540,
-        margin=dict(l=12, r=110, t=42, b=18),
+        height=560,
+        margin=dict(l=12, r=115, t=65, b=20),
         xaxis_rangeslider_visible=False,
-        title=f"{item['symbol']} ({timeframe}) — {direction} | {item['status']} | 4H: {item.get('trend_4h', '-')} | R:R 1:{item['rr']}",
-        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+        title=dict(
+            text=f"{item['symbol']} ({timeframe}) — {direction} | {item['status']} | 4H: {item.get('trend_4h', '-')} | R:R 1:{item['rr']}",
+            y=0.97,
+        ),
+        legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
     )
     return fig
 def _render_metric_box(col, label: str, value: str, sub: str = "", sub_color: str = "#475569") -> None:
@@ -284,10 +290,11 @@ def _render_metric_box(col, label: str, value: str, sub: str = "", sub_color: st
         unsafe_allow_html=True,
     )
 
+
 def main() -> None:
     now_pkt = datetime.now(PKT_TZ).strftime("%I:%M:%S %p PKT")
     st.title("📐 SMC Trading Bot — CHoCH + BOS + Fib (0.618–0.786) & Deep FVG")
-    st.caption(f"Single-TP Structure & Limit-Zone Scanner • Updated {now_pkt}")
+    st.caption(f"Near-Entry Single-TP Structure Scanner • Updated {now_pkt}")
 
     secret_token, secret_chat_id = _get_telegram_secrets()
 
@@ -309,7 +316,7 @@ def main() -> None:
         )
         pivot_bars = 2 if pivot_mode.startswith("2") else 3
 
-        st.subheader("🛡️ Quality & Trend Filters")
+        st.subheader("🛡️ Quality & Proximity Filters")
         use_4h_filter = st.checkbox(
             "Align with 4H Trend (EMA 50/200)",
             value=True,
@@ -323,13 +330,21 @@ def main() -> None:
             step=0.1,
             help="Default 1.4 unlocks clean single-TP Golden Pocket trades.",
         )
+        max_entry_dist = st.slider(
+            "Max Distance to Entry (%)",
+            min_value=0.5,
+            max_value=10.0,
+            value=2.0,
+            step=0.5,
+            help="Only show setups already inside the Golden Pocket or within X% of entry.",
+        )
         only_top_one = st.checkbox(
-            "Focus on #1 Highest-Score Signal Only",
+            "Focus on #1 Near-Entry Signal Only",
             value=True,
-            help="Displays and alerts only the single highest-scoring qualified setup.",
+            help="Displays and alerts only the single closest/highest-scoring ready setup.",
         )
 
-        st.subheader("💰 Risk, Margin & Leverage")
+        st.subheader("💰 Risk, Margin & Leverage (Isolated)")
         account_balance = st.number_input(
             "Account Balance ($ USDT)",
             min_value=10.0,
@@ -354,7 +369,7 @@ def main() -> None:
         enable_tg = st.checkbox("Auto-send Telegram Alerts", value=bool(secret_token and secret_chat_id))
         tg_scope = st.radio(
             "Alert Trigger",
-            options=["Only ENTER NOW (In Zone)", "ENTER NOW + LIMIT READY"],
+            options=["Only ENTER NOW (In Zone)", "ENTER NOW + Near Limit (<= Max %)"],
             index=0,
         )
         tg_token = st.text_input("Bot Token", value=secret_token, type="password")
@@ -367,7 +382,8 @@ def main() -> None:
                 "status": "ENTER NOW (IN ZONE)",
                 "trend_4h": "BULLISH",
                 "score": 92,
-                "entry_timing": "Test alert from Single-TP SMC CHoCH + BOS + Fib Bot.",
+                "dist_pct": 0.15,
+                "entry_timing": "Test alert from Near-Entry Single-TP SMC Bot.",
                 "live_price": 95000.0,
                 "entry": 94850.0,
                 "sl": 93900.0,
@@ -393,7 +409,7 @@ def main() -> None:
         if not coins:
             coins = DEFAULT_SMC_COINS
 
-        show_all = st.checkbox("Show filtered / no-structure coins in table", value=False)
+        show_all = st.checkbox("Show all / filtered coins in table", value=False)
         scan_clicked = st.button("🔍 Scan SMC Structures", type="primary", use_container_width=True)
 
     scan_sig = (timeframe, pivot_bars, use_4h_filter, min_rr, tuple(coins))
@@ -417,13 +433,21 @@ def main() -> None:
     results = st.session_state.get("smc_results", [])
     active_tf = st.session_state.get("smc_tf", timeframe)
 
-    valid_setups = [r for r in results if r.get("smc") and r["smc"].get("valid")]
-    # Rank strictly by Score first, then R:R so the #1 highest-scoring qualified signal is picked
-    valid_setups.sort(key=lambda r: (-r.get("score", 0), -r.get("rr", 0)))
+    all_valid = [r for r in results if r.get("smc") and r["smc"].get("valid")]
+    valid_setups = [
+        r for r in all_valid
+        if r.get("status") == "ENTER NOW (IN ZONE)" or r.get("dist_pct", 999.0) <= max_entry_dist
+    ]
+    valid_setups.sort(
+        key=lambda r: (
+            0 if r.get("status") == "ENTER NOW (IN ZONE)" else 1,
+            r.get("dist_pct", 999.0),
+            -r.get("score", 0),
+        )
+    )
 
     display_setups = valid_setups[:1] if (only_top_one and valid_setups) else valid_setups
-    in_zone_count = sum(1 for r in valid_setups if r.get("status") == "ENTER NOW (IN ZONE)")
-    limit_count = sum(1 for r in valid_setups if r.get("status") == "LIMIT ORDER READY")
+    in_zone_count = sum(1 for r in all_valid if r.get("status") == "ENTER NOW (IN ZONE)")
 
     # ---------------- AUTOMATIC TELEGRAM ALERT DISPATCH ----------------
     if enable_tg and tg_token and tg_chat_id and display_setups:
@@ -447,22 +471,31 @@ def main() -> None:
     # ---------------- TOP SUMMARY METRICS ----------------
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Pairs Scanned", len(results))
-    m2.metric("Qualified Setups", len(valid_setups))
+    m2.metric(f"Near Entry (<= {max_entry_dist}%)", len(valid_setups))
     m3.metric("Enter Now (In Zone)", in_zone_count)
-    m4.metric("Top Pick Score", f"{display_setups[0]['score']}/100" if display_setups else "-")
+    m4.metric("Top Pick Distance", f"{display_setups[0]['dist_pct']:.2f}%" if display_setups else "-")
+
     st.divider()
 
     if not display_setups:
+        closest_msg = ""
+        if all_valid:
+            all_valid.sort(key=lambda r: r.get("dist_pct", 999.0))
+            nearest = all_valid[0]
+            closest_msg = (
+                f" Closest qualified setup right now is **{nearest['symbol']} ({nearest['side']})** "
+                f"at **{nearest.get('dist_pct', 0):.2f}%** from entry — slide **Max Distance to Entry (%)** "
+                f"up to **{nearest.get('dist_pct', 0) + 0.5:.1f}%** to view it."
+            )
         st.info(
-            f"No CHoCH + BOS + Fib setups passed your filters on **{active_tf}** "
-            f"(4H Trend Filter: **{'ON' if use_4h_filter else 'OFF'}**, Min R:R: **1:{min_rr}**). "
-            "Check 'Show filtered / no-structure coins in table' below to see which setups were filtered out."
+            f"No CHoCH + BOS + Fib setups are within **{max_entry_dist}%** of entry on **{active_tf}** "
+            f"(4H Trend Filter: **{'ON' if use_4h_filter else 'OFF'}**, Min R:R: **1:{min_rr}**).{closest_msg}"
         )
     else:
         header_title = (
-            "🏆 #1 Highest-Scoring Qualified Signal (Single-TP Trade Plan)"
+            "🏆 #1 Near-Entry Qualified Signal (Single-TP Trade Plan)"
             if only_top_one
-            else "🎯 Actionable SMC Trade Plans (Single-TP)"
+            else "🎯 Near-Entry Qualified SMC Trade Plans (Single-TP)"
         )
         st.subheader(header_title)
 
@@ -487,7 +520,8 @@ def main() -> None:
                         </span>
                         <span style="color:#ffffff;">
                             <span class="{badge_cls}">{status}</span>
-                            &nbsp; <strong style="color:#ffffff;">Score: {item.get('score', 0)}/100</strong>
+                            &nbsp; <strong style="color:#fcd34d;">Dist: {item.get('dist_pct', 0):.2f}%</strong>
+                            &nbsp;|&nbsp; <strong style="color:#ffffff;">Score: {item.get('score', 0)}/100</strong>
                             &nbsp;|&nbsp; <strong style="color:#38bdf8;">4H: {trend_4h}</strong>
                             &nbsp;|&nbsp; <code style="color:#93c5fd; background:#1f2937; padding:2px 6px; border-radius:4px;">{item.get('fvg_status', '-')}</code>
                         </span>
@@ -501,11 +535,11 @@ def main() -> None:
             )
 
             c1, c2, c3, c4, c5, c6 = st.columns(6)
-            _render_metric_box(c1, "Live Price", fmt_price(item["live_price"]), "Current Market")
+            _render_metric_box(c1, "Live Price", fmt_price(item["live_price"]), f"{item.get('dist_pct', 0):.2f}% from entry")
             _render_metric_box(c2, "Entry Price", fmt_price(item["entry"]), "0.618–0.786 Zone", "#0369a1")
             _render_metric_box(c3, "Stop Loss (SL)", fmt_price(item["sl"]), "Structural Invalidation", "#dc2626")
             _render_metric_box(c4, "Take Profit (100%)", fmt_price(item["tp"]), f"R:R 1:{item['rr']}", "#059669")
-            _render_metric_box(c5, "Margin Required", f"${item['margin_usd']:.2f}", f"{item['leverage']}x Leverage")
+            _render_metric_box(c5, "Isolated Margin", f"${item['margin_usd']:.2f}", f"{item['leverage']}x Leverage")
             _render_metric_box(c6, "Est. Profit / Risk", f"+${item['reward_usd']:.2f}", f"-${item['risk_usd']:.2f} max risk", "#059669")
 
         st.divider()
@@ -541,12 +575,13 @@ def main() -> None:
 
     # ---------------- FULL SCANNER SUMMARY TABLE ----------------
     st.subheader("📋 Full Watchlist Scan Overview")
-    table_rows = results if show_all else (valid_setups if valid_setups else results)
+    table_rows = results if show_all else (all_valid if all_valid else results)
     df_table = pd.DataFrame(
         [
             {
                 "Symbol": r.get("symbol", "-"),
                 "Status": r.get("status", "-"),
+                "Dist (%)": f"{r['dist_pct']:.2f}%" if r.get("dist_pct", 999.0) < 900 else "-",
                 "Side": r.get("side", "-"),
                 "4H Trend": r.get("trend_4h", "-"),
                 "Live Price": fmt_price(r["live_price"]) if r.get("live_price") else "-",
@@ -555,7 +590,6 @@ def main() -> None:
                 "Take Profit": fmt_price(r["tp"]) if r.get("tp") else "-",
                 "R:R": f"1:{r['rr']}" if r.get("rr") else "-",
                 "Margin ($)": f"${r['margin_usd']:.2f}" if r.get("margin_usd") else "-",
-                "Leverage": f"{r.get('leverage', leverage)}x",
                 "Zone Type": r.get("fvg_status", "-"),
                 "Score": r.get("score", 0),
             }
@@ -563,6 +597,7 @@ def main() -> None:
         ]
     )
     st.dataframe(df_table, use_container_width=True, hide_index=True)
+
 
 if __name__ == "__main__":
     main()
