@@ -1,4 +1,5 @@
 from datetime import datetime, timedelta
+import time
 from zoneinfo import ZoneInfo
 import pandas as pd
 import plotly.graph_objects as go
@@ -294,13 +295,24 @@ def _render_metric_box(col, label: str, value: str, sub: str = "", sub_color: st
 def main() -> None:
     now_pkt = datetime.now(PKT_TZ).strftime("%I:%M:%S %p PKT")
     st.title("📐 SMC Trading Bot — CHoCH + BOS + Fib (0.618–0.786) & Deep FVG")
-    st.caption(f"Near-Entry Single-TP Structure Scanner • Updated {now_pkt}")
+    st.caption(f"Auto-Scanning Near-Entry Single-TP Structure Scanner • Updated {now_pkt}")
 
     secret_token, secret_chat_id = _get_telegram_secrets()
 
     # ---------------- SIDEBAR CONTROLS ----------------
     with st.sidebar:
         st.header("⚙️ SMC Scanner Settings")
+        auto_scan = st.checkbox(
+            "🔄 Auto-Scan Until Signal Found",
+            value=True,
+            help="Continuously re-scans every X seconds until a near-entry setup qualifies, then pauses.",
+        )
+        scan_interval = st.select_slider(
+            "Scan Interval (Seconds)",
+            options=[30, 60, 120, 300],
+            value=60,
+        )
+
         timeframe = st.selectbox(
             "Chart Timeframe",
             options=["15m", "1h", "4h"],
@@ -383,7 +395,7 @@ def main() -> None:
                 "trend_4h": "BULLISH",
                 "score": 92,
                 "dist_pct": 0.15,
-                "entry_timing": "Test alert from Near-Entry Single-TP SMC Bot.",
+                "entry_timing": "Test alert from Auto-Scanning Single-TP SMC Bot.",
                 "live_price": 95000.0,
                 "entry": 94850.0,
                 "sl": 93900.0,
@@ -413,7 +425,9 @@ def main() -> None:
         scan_clicked = st.button("🔍 Scan SMC Structures", type="primary", use_container_width=True)
 
     scan_sig = (timeframe, pivot_bars, use_4h_filter, min_rr, tuple(coins))
-    if "smc_results" not in st.session_state or st.session_state.get("smc_sig") != scan_sig or scan_clicked:
+    auto_triggered = st.session_state.pop("auto_rescan_now", False)
+
+    if "smc_results" not in st.session_state or st.session_state.get("smc_sig") != scan_sig or scan_clicked or auto_triggered:
         with st.spinner(
             f"Scanning {len(coins)} pairs on {timeframe} (4H Filter={'ON' if use_4h_filter else 'OFF'}, Min R:R=1:{min_rr})..."
         ):
@@ -474,7 +488,6 @@ def main() -> None:
     m2.metric(f"Near Entry (<= {max_entry_dist}%)", len(valid_setups))
     m3.metric("Enter Now (In Zone)", in_zone_count)
     m4.metric("Top Pick Distance", f"{display_setups[0]['dist_pct']:.2f}%" if display_setups else "-")
-
     st.divider()
 
     if not display_setups:
@@ -597,6 +610,22 @@ def main() -> None:
         ]
     )
     st.dataframe(df_table, use_container_width=True, hide_index=True)
+
+    # ---------------- AUTO-SCAN UNTIL SIGNAL FOUND ----------------
+    if auto_scan:
+        if display_setups:
+            st.success(
+                f"✅ **Signal Found ({display_setups[0]['symbol']} — {display_setups[0]['status']})!** "
+                "Auto-scan paused so you can review and execute your trade. Click **🔍 Scan SMC Structures** anytime to resume."
+            )
+        else:
+            st.warning(
+                f"⏳ **Auto-Scanning Active:** No near-entry signal within **{max_entry_dist}%** yet. "
+                f"Automatically re-scanning all {len(coins)} pairs in **{scan_interval} seconds**..."
+            )
+            time.sleep(int(scan_interval))
+            st.session_state["auto_rescan_now"] = True
+            st.rerun()
 
 
 if __name__ == "__main__":
