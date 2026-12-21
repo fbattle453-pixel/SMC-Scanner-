@@ -18,8 +18,6 @@ OKX_CANDLES_URL = f"https://{_OKX_HOST}/api/v5/market/candles"
 GATE_CANDLES_URL = f"https://{_GATE_HOST}/api/v4/futures/usdt/candlesticks"
 MEXC_KLINES_URL = f"https://{_MEXC_HOST}/api/v3/klines"
 
-
-
 DEFAULT_SMC_COINS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT",
     "ADAUSDT", "AVAXUSDT", "SUIUSDT", "LINKUSDT", "LTCUSDT", "DOTUSDT",
@@ -51,7 +49,7 @@ def make_session() -> requests.Session:
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=16)
     session.mount("https://", adapter)
-    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Bot/3.0"})
+    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Bot/4.0"})
     return session
 
 def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", limit: int = 210) -> pd.DataFrame:
@@ -442,16 +440,16 @@ def send_telegram_smc_alert(bot_token: str, chat_id: str, item: Dict[str, Any], 
 
     side_icon = "🟢 LONG" if item.get("side") == "LONG" else "🔴 SHORT"
     msg = (
-        f"📐 <b>TOP SMC SIGNAL ({timeframe.upper()})</b>\n"
+        f"📐 <b>TOP NEAR-ENTRY SMC SIGNAL ({timeframe.upper()})</b>\n"
         f"Pair: <b>{item['symbol']}</b> | {side_icon}\n"
-        f"Status: <b>{item['status']}</b>\n"
+        f"Status: <b>{item['status']}</b> ({item.get('dist_pct', 0):.2f}% from entry)\n"
         f"4H Trend: <b>{item.get('trend_4h', 'N/A')}</b> | Score: <b>{item['score']}/100</b>\n\n"
         f"⏰ <b>Action:</b> {item['entry_timing']}\n\n"
         f"• Live Price: <code>{fmt_price(item['live_price'])}</code>\n"
         f"• Entry Price: <code>{fmt_price(item['entry'])}</code>\n"
         f"• Stop Loss (SL): <code>{fmt_price(item['sl'])}</code>\n"
         f"• Take Profit (100% Exit): <code>{fmt_price(item['tp'])}</code> (R:R 1:{item['rr']})\n"
-        f"• Margin: <b>${item['margin_usd']:.2f}</b> ({item['leverage']}x) | Est. Profit: <b>+${item['reward_usd']:.2f}</b> (Risk: -${item['risk_usd']:.2f})"
+        f"• Margin (Isolated): <b>${item['margin_usd']:.2f}</b> ({item['leverage']}x) | Est. Profit: <b>+${item['reward_usd']:.2f}</b> (Risk: -${item['risk_usd']:.2f})"
     )
     tg_base = "https://" + "api.telegram.org"
     url = f"{tg_base}/bot{bot_token.strip()}/sendMessage"
@@ -488,6 +486,7 @@ def analyze_smc_coin(
         "sl": 0.0,
         "tp": 0.0,
         "rr": 0.0,
+        "dist_pct": 999.0,
         "margin_usd": 0.0,
         "position_usd": 0.0,
         "risk_usd": 0.0,
@@ -523,6 +522,8 @@ def analyze_smc_coin(
         sl_dist_pct = abs(entry - sl) / max(entry, 1e-12)
         tp_dist_pct = abs(tp - entry) / max(entry, 1e-12)
         rr = round(tp_dist_pct / max(sl_dist_pct, 1e-6), 2)
+        dist_to_entry_pct = ((live_price - entry) / max(entry, 1e-12)) * 100.0
+        abs_dist_pct = round(abs(dist_to_entry_pct), 2)
 
         df_4h_pre = df if timeframe == "4h" else None
         trend_4h = get_4h_trend_bias(session, symbol, df_4h_override=df_4h_pre)
@@ -538,6 +539,7 @@ def analyze_smc_coin(
             out["sl"] = sl
             out["tp"] = tp
             out["rr"] = rr
+            out["dist_pct"] = abs_dist_pct
             out["df"] = df
             return out
 
@@ -553,6 +555,7 @@ def analyze_smc_coin(
                 out["sl"] = sl
                 out["tp"] = tp
                 out["rr"] = rr
+                out["dist_pct"] = abs_dist_pct
                 out["df"] = df
                 return out
             if direction == "SHORT" and trend_4h != "BEARISH":
@@ -566,10 +569,10 @@ def analyze_smc_coin(
                 out["sl"] = sl
                 out["tp"] = tp
                 out["rr"] = rr
+                out["dist_pct"] = abs_dist_pct
                 out["df"] = df
                 return out
-
-        # Risk-based Margin & Leverage sizing strictly for single TP
+        # Isolated Margin & Risk-based Position Sizing strictly for single TP
         risk_usd = round(account_balance * (risk_pct / 100.0), 2)
         raw_position_usd = risk_usd / max(sl_dist_pct, 0.002)
         max_position_usd = account_balance * leverage * 0.90
@@ -578,31 +581,30 @@ def analyze_smc_coin(
         actual_risk_usd = round(position_usd * sl_dist_pct, 2)
         reward_usd = round(position_usd * tp_dist_pct, 2)
 
-        dist_to_entry_pct = ((live_price - entry) / max(entry, 1e-12)) * 100.0
         in_zone = (zone_bot * 0.9985) <= live_price <= (zone_top * 1.0015)
 
         if in_zone:
             status = "ENTER NOW (IN ZONE)"
             entry_timing = (
-                f"ACTIVE NOW: Price ({fmt_price(live_price)}) is inside the 0.618–0.786 Fib + FVG zone. "
+                f"ACTIVE NOW ({abs_dist_pct:.2f}% from entry): Price ({fmt_price(live_price)}) is inside the 0.618–0.786 Fib + FVG zone. "
                 f"Enter {direction} around {fmt_price(entry)}."
             )
         elif direction == "LONG" and live_price > zone_top:
             status = "LIMIT ORDER READY"
             entry_timing = (
-                f"WAIT FOR PULLBACK ({abs(dist_to_entry_pct):.2f}% lower): Do NOT chase top. "
-                f"Place Buy Limit at {fmt_price(entry)} (0.618–0.786 Fib + Deep FVG)."
+                f"NEAR ENTRY ({abs_dist_pct:.2f}% pullback needed): Place Buy Limit at {fmt_price(entry)} "
+                f"(0.618–0.786 Fib + Deep FVG)."
             )
         elif direction == "SHORT" and live_price < zone_bot:
             status = "LIMIT ORDER READY"
             entry_timing = (
-                f"WAIT FOR RALLY ({abs(dist_to_entry_pct):.2f}% higher): Do NOT chase bottom. "
-                f"Place Sell Limit at {fmt_price(entry)} (0.618–0.786 Fib + Deep FVG)."
+                f"NEAR ENTRY ({abs_dist_pct:.2f}% rally needed): Place Sell Limit at {fmt_price(entry)} "
+                f"(0.618–0.786 Fib + Deep FVG)."
             )
         else:
             status = "DEEP RETRACEMENT"
             entry_timing = (
-                f"DEEP ZONE ({abs(dist_to_entry_pct):.2f}% from ideal entry): "
+                f"DEEP ZONE ({abs_dist_pct:.2f}% from ideal entry): "
                 f"Look for rejection candle near {fmt_price(entry)} before SL {fmt_price(sl)}."
             )
 
@@ -617,6 +619,8 @@ def analyze_smc_coin(
             score += 5
         if in_zone:
             score += 8
+        elif abs_dist_pct <= 1.5:
+            score += 5
 
         return {
             "symbol": symbol,
@@ -630,6 +634,7 @@ def analyze_smc_coin(
             "sl": sl,
             "tp": tp,
             "rr": rr,
+            "dist_pct": abs_dist_pct,
             "margin_usd": margin_usd,
             "position_usd": position_usd,
             "risk_usd": actual_risk_usd,
@@ -648,6 +653,7 @@ def analyze_smc_coin(
         out["status"] = "ERROR"
         out["entry_timing"] = f"Error: {str(exc)[:60]}"
         return out
+
 
 def run_smc_scanner(
     coins: List[str],
@@ -683,17 +689,18 @@ def run_smc_scanner(
 
     def _rank(r: Dict[str, Any]) -> tuple:
         st_val = r.get("status", "")
+        dist_val = r.get("dist_pct", 999.0)
         if st_val == "ENTER NOW (IN ZONE)":
-            return (0, -r.get("score", 0), -r.get("rr", 0))
+            return (0, -r.get("score", 0), dist_val)
         if st_val == "LIMIT ORDER READY":
-            return (1, -r.get("score", 0), -r.get("rr", 0))
+            return (1, dist_val, -r.get("score", 0))
         if st_val == "DEEP RETRACEMENT":
-            return (2, -r.get("score", 0), -r.get("rr", 0))
+            return (2, dist_val, -r.get("score", 0))
         if st_val.startswith("FILTERED"):
-            return (3, -r.get("rr", 0), 0)
+            return (3, -r.get("rr", 0), dist_val)
         if st_val == "NO STRUCTURE":
-            return (4, 0, 0)
-        return (5, 0, 0)
+            return (4, 999.0, 0)
+        return (5, 999.0, 0)
 
     results.sort(key=_rank)
     return results
