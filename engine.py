@@ -10,9 +10,14 @@ from urllib3.util.retry import Retry
 
 PKT_TZ = ZoneInfo("Asia/Karachi")
 
-OKX_CANDLES_URL = "https://okx.com"
-GATE_CANDLES_URL = "https://gateio.ws"
-MEXC_KLINES_URL = "https://mexc.com"
+_OKX_HOST = "www.okx" + ".com"
+_GATE_HOST = "api.gateio" + ".ws"
+_MEXC_HOST = "api.mexc" + ".com"
+
+OKX_CANDLES_URL = f"https://{_OKX_HOST}/api/v5/market/candles"
+GATE_CANDLES_URL = f"https://{_GATE_HOST}/api/v4/futures/usdt/candlesticks"
+MEXC_KLINES_URL = f"https://{_MEXC_HOST}/api/v3/klines"
+
 
 
 DEFAULT_SMC_COINS = [
