@@ -1,457 +1,435 @@
-import streamlit as st
-import streamlit.components.v1 as components
-import pandas as pd
-import requests
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
 
-from engine import (
-    DEFAULT_SWING_COINS,
-    get_pkt_window_status,
-    run_swing_scanner,
-)
-
-# ==============================================================================
-# PAGE CONFIG & SESSION STATE
-# ==============================================================================
-st.set_page_config(
-    page_title="1H–4H Swing & Breakout Scanner",
-    page_icon="📈",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
+from engine import DEFAULT_SMC_COINS, run_smc_scanner
 
 PKT_TZ = ZoneInfo("Asia/Karachi")
 
-
-def get_pkt_now() -> datetime:
-    return datetime.now(PKT_TZ)
-
-
-if "last_scan_df" not in st.session_state:
-    st.session_state.last_scan_df = pd.DataFrame()
-if "last_btc_regime" not in st.session_state:
-    st.session_state.last_btc_regime = {
-        "bias": "NEUTRAL",
-        "live_surge": "NONE",
-        "summary": "Waiting for first scan...",
-    }
-if "last_scan_time" not in st.session_state:
-    st.session_state.last_scan_time = "Never"
-if "next_scan_dt" not in st.session_state:
-    st.session_state.next_scan_dt = get_pkt_now()
-if "alerted_keys" not in st.session_state:
-    st.session_state.alerted_keys = set()
-if "custom_coins" not in st.session_state:
-    st.session_state.custom_coins = []
-if "last_scanned_coins" not in st.session_state:
-    st.session_state.last_scanned_coins = []
-if "last_min_score" not in st.session_state:
-    st.session_state.last_min_score = 68
-if "force_rescan" not in st.session_state:
-    st.session_state.force_rescan = False
-if "has_active_signal" not in st.session_state:
-    st.session_state.has_active_signal = False
-
-
-# ==============================================================================
-# TELEGRAM & SOUND ALERT HELPERS
-# ==============================================================================
-def get_telegram_credentials():
-    token = ""
-    chat_id = ""
-    try:
-        token = st.secrets.get("TELEGRAM_BOT_TOKEN", "") or st.secrets.get("TELEGRAM_TOKEN", "")
-        chat_id = st.secrets.get("TELEGRAM_CHAT_ID", "")
-    except Exception:
-        pass
-    return str(token).strip(), str(chat_id).strip()
-
-
-def send_telegram_message(text: str) -> tuple[bool, str]:
-    token, chat_id = get_telegram_credentials()
-    if not token or not chat_id:
-        return False, "Missing TELEGRAM_BOT_TOKEN or TELEGRAM_CHAT_ID in Streamlit Secrets."
-    base = "https://api." + "telegram.org/bot"
-    url = base + token + "/sendMessage"
-    payload = {
-        "chat_id": chat_id,
-        "text": text,
-        "parse_mode": "HTML",
-        "disable_web_page_preview": True,
-    }
-    try:
-        r = requests.post(url, json=payload, timeout=8)
-        if r.status_code == 200:
-            return True, "Sent!"
-        return False, f"Telegram API {r.status_code}: {r.text[:120]}"
-    except Exception as e:
-        return False, f"Request error: {e}"
-
-
-def play_chime():
-    components.html(
-        """
-        <script>
-        try {
-            const ctx = new (window.AudioContext || window.webkitAudioContext)();
-            const notes = [587.33, 880.00, 1174.66];
-            notes.forEach((freq, idx) => {
-                const osc = ctx.createOscillator();
-                const gain = ctx.createGain();
-                osc.type = 'triangle';
-                osc.frequency.setValueAtTime(freq, ctx.currentTime + idx * 0.14);
-                gain.gain.setValueAtTime(0.18, ctx.currentTime + idx * 0.14);
-                gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + idx * 0.14 + 0.35);
-                osc.connect(gain);
-                gain.connect(ctx.destination);
-                osc.start(ctx.currentTime + idx * 0.14);
-                osc.stop(ctx.currentTime + idx * 0.14 + 0.36);
-            });
-        } catch(e) {}
-        </script>
-        """,
-        height=0,
-    )
-
-
-# ==============================================================================
-# SIDEBAR CONTROLS
-# ==============================================================================
-with st.sidebar:
-    st.header("⚙️ Swing & Breakout Settings")
-
-    st.markdown("### 🕒 PKT Trading Windows")
-    st.info(
-        "**Favorable High-Trust Windows:**\n"
-        "• **02:05 PM – 03:15 PM PKT** (Post-London Open)\n"
-        "• **08:05 PM – 09:30 PM PKT** (Post-US Open)\n"
-        "• **Hourly Pause:** `:58` to `:04` (Candle Rollover)"
-    )
-
-    strict_pkt_lock = st.toggle(
-        "Enforce Favorable PKT Windows Only",
-        value=True,
-        help="Automatically pauses auto-hunting outside favorable PKT windows and during :58–:04 hourly candle rollover.",
-    )
-    auto_refresh = st.toggle(
-        "Live Auto-Hunt Engine",
-        value=True,
-        help="Hunts every 15s inside favorable PKT windows until a valid signal triggers, then rests 5m.",
-    )
-
-    st.divider()
-    leverage = st.slider("Isolated Leverage", min_value=2, max_value=20, value=8, step=1)
-    margin_usd = st.number_input("Margin per Trade ($)", min_value=10.0, max_value=50000.0, value=100.0, step=10.0)
-    min_score = st.slider(
-        "Min Signal Score",
-        min_value=50,
-        max_value=85,
-        value=68,
-        step=2,
-        help="68+ recommended for high-probability 1H/4H swings & breakouts.",
-    )
-
-    st.divider()
-    st.subheader("🪙 Watchlist Coins")
-    new_coin = st.text_input("Add Pair (e.g. NEARUSDT)", "").strip().upper()
-    if st.button("➕ Add Coin", width="stretch") and new_coin:
-        if not new_coin.endswith("USDT"):
-            new_coin += "USDT"
-        if new_coin not in DEFAULT_SWING_COINS and new_coin not in st.session_state.custom_coins:
-            st.session_state.custom_coins.append(new_coin)
-            st.session_state.force_rescan = True
-
-    all_coins = DEFAULT_SWING_COINS + st.session_state.custom_coins
-    selected_coins = st.multiselect("Active Pairs to Scan", options=all_coins, default=all_coins)
-
-    st.divider()
-    st.subheader("🔔 Alerts")
-    enable_tg = st.toggle("Send Telegram Alerts", value=True)
-    enable_sound = st.toggle("Play Browser Sound", value=True)
-
-    if st.button("📨 Send Test Telegram Alert", width="stretch"):
-        now_str = get_pkt_now().strftime("%I:%M:%S %p PKT")
-        ok, msg = send_telegram_message(
-            f"✅ <b>1H–4H Swing Scanner Connected!</b>\n"
-            f"Favorable Windows: 02:05–03:15 PM & 08:05–09:30 PM PKT\n"
-            f"Time: {now_str}"
-        )
-        if ok:
-            st.success("Test alert sent to Telegram!")
-        else:
-            st.error(msg)
-# ==============================================================================
-# SCANNER EXECUTION & TELEGRAM DISPATCH
-# ==============================================================================
-HUNT_INTERVAL_SEC = 15
-SIGNAL_REST_MINUTES = 5
-
-
-def fmt_price(val: float) -> str:
-    if val >= 100:
-        return f"{val:.2f}"
-    if val >= 1:
-        return f"{val:.4f}"
-    if val >= 0.01:
-        return f"{val:.5f}"
-    return f"{val:.7f}"
-
-
-def trigger_scan(status_box=None):
-    if not selected_coins:
-        st.warning("Select at least one coin or add a custom symbol in the sidebar.")
-        return
-
-    if status_box is not None:
-        status_box.warning(
-            f"🔄 **SCANNING NOW...** Evaluating closed 1H, 4H & 1D structure across {len(selected_coins)} coins..."
-        )
-
-    df_res, btc_info = run_swing_scanner(
-        coins=selected_coins,
-        leverage=leverage,
-        margin_usd=margin_usd,
-        min_score=min_score,
-    )
-
-    now_pkt = get_pkt_now()
-    st.session_state.last_scan_df = df_res
-    st.session_state.last_btc_regime = btc_info
-    st.session_state.last_scan_time = now_pkt.strftime("%I:%M:%S %p PKT")
-    st.session_state.last_scanned_coins = list(selected_coins)
-    st.session_state.last_min_score = int(min_score)
-
-    active_df = df_res[df_res["status"] == "ACTIVE SIGNAL"] if not df_res.empty else pd.DataFrame()
-    has_signal = not active_df.empty
-    st.session_state.has_active_signal = has_signal
-
-    if has_signal:
-        st.session_state.next_scan_dt = now_pkt + timedelta(minutes=SIGNAL_REST_MINUTES)
-    else:
-        st.session_state.next_scan_dt = now_pkt + timedelta(seconds=HUNT_INTERVAL_SEC)
-
-    if status_box is not None:
-        status_box.empty()
-
-    if has_signal:
-        new_alert_fired = False
-        hour_bucket = now_pkt.strftime("%Y%m%d_%H")
-
-        for _, row in active_df.iterrows():
-            dedup_key = f"{row['symbol']}_{row['side']}_{row['setup']}_{hour_bucket}"
-            if dedup_key not in st.session_state.alerted_keys:
-                st.session_state.alerted_keys.add(dedup_key)
-                new_alert_fired = True
-
-                if enable_tg:
-                    side_icon = "🟢 LONG" if row["side"] == "LONG" else "🔴 SHORT"
-                    tg_msg = (
-                        f"🚨 <b>1H DATA-DRIVEN SIGNAL ({leverage}x ISOLATED)</b>\n"
-                        f"<b>Pair:</b> {row['symbol']} | {side_icon}\n"
-                        f"<b>Setup:</b> [{row['setup']}] | Score: <b>{row['score']}/100</b>\n"
-                        f"<b>Patterns:</b> {row['patterns']}\n"
-                        f"━━━━━━━━━━━━━━━\n"
-                        f"<b>Entry:</b> <code>{fmt_price(row['price'])}</code>\n"
-                        f"<b>Data-Driven TP:</b> <code>{fmt_price(row['tp'])}</code> (+{row['tp_pct']}% | +${row['est_profit']})\n"
-                        f"<b>Data-Driven SL:</b> <code>{fmt_price(row['sl'])}</code> (-{row['sl_pct']}% | -${row['est_loss']})\n"
-                        f"<b>Dynamic R:R:</b> {row['rr']}x | <b>Est. Hold:</b> {row['est_time']}\n"
-                        f"<b>What's Next:</b> {row['forecast']}\n"
-                        f"━━━━━━━━━━━━━━━\n"
-                        f"<i>{row['note']}</i>\n"
-                        f"🕒 {now_pkt.strftime('%I:%M %p PKT')}"
-                    )
-                    send_telegram_message(tg_msg)
-
-        if new_alert_fired and enable_sound:
-            play_chime()
-
-
-# ==============================================================================
-# MAIN DASHBOARD HEADER & PKT WINDOW STATUS
-# ==============================================================================
-pkt_now = get_pkt_now()
-win_info = get_pkt_window_status(pkt_now)
-
-st.title("📈 1H–4H Multi-Setup Swing Scanner")
-st.caption(
-    f"Mode: **{leverage}x Isolated** | Margin: **${margin_usd:.0f}** | "
-    f"Favorable Windows: **{win_info['windows_text']}** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
+st.set_page_config(
+    page_title="SMC CHoCH + BOS + Fib Bot",
+    page_icon="📐",
+    layout="wide",
 )
 
-if win_info["is_favorable"]:
-    st.success(f"🟢 **{win_info['status_label']}:** {win_info['message']}")
-elif win_info["is_rollover"]:
-    st.warning(f"⏳ **{win_info['status_label']}:** {win_info['message']}")
-else:
-    st.error(f"🛑 **{win_info['status_label']}:** {win_info['message']}")
-
-col_btn, col_btc, col_status = st.columns([1.1, 2.2, 1.7])
-with col_btn:
-    scan_clicked = st.button("🔍 Scan Now", type="primary", width="stretch")
-
-with col_status:
-    status_placeholder = st.empty()
-
-coins_changed = selected_coins != st.session_state.last_scanned_coins
-score_changed = int(min_score) != int(st.session_state.last_min_score)
-can_auto_scan = win_info["is_favorable"] or (not strict_pkt_lock)
-
-if (
-    scan_clicked
-    or (can_auto_scan and (st.session_state.force_rescan or coins_changed or score_changed))
-    or (can_auto_scan and st.session_state.last_scan_df.empty and selected_coins)
-):
-    st.session_state.force_rescan = False
-    trigger_scan(status_placeholder)
-
-btc_reg = st.session_state.last_btc_regime
-with col_btc:
-    st.info(f"**Macro Guard:** {btc_reg.get('summary', 'Ready')}")
+st.markdown(
+    """
+    <style>
+    .block-container { padding-top: 1.1rem; padding-bottom: 2rem; }
+    .smc-card {
+        background: #111827;
+        border: 1px solid #1f2937;
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin-bottom: 10px;
+    }
+    .badge-now {
+        background: #065f46; color: #6ee7b7; padding: 3px 9px;
+        border-radius: 6px; font-weight: 700; font-size: 0.82rem;
+    }
+    .badge-limit {
+        background: #1e3a8a; color: #93c5fd; padding: 3px 9px;
+        border-radius: 6px; font-weight: 700; font-size: 0.82rem;
+    }
+    .badge-deep {
+        background: #78350f; color: #fcd34d; padding: 3px 9px;
+        border-radius: 6px; font-weight: 700; font-size: 0.82rem;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
 
-@st.fragment(run_every=1 if auto_refresh else None)
-def render_live_timer():
-    now_tick = get_pkt_now()
-    w_tick = get_pkt_window_status(now_tick)
+def _tf_delta(tf: str) -> timedelta:
+    return {
+        "15m": timedelta(minutes=15),
+        "1h": timedelta(hours=1),
+        "4h": timedelta(hours=4),
+        "1d": timedelta(days=1),
+    }.get(tf, timedelta(hours=1))
 
-    if not auto_refresh:
-        st.error(f"⏸️ **AUTO-SCAN PAUSED** | Last Scan: `{st.session_state.last_scan_time}`")
-        return
 
-    if strict_pkt_lock and not w_tick["is_favorable"]:
-        st.warning(
-            f"🔒 **AUTO-HUNT LOCKED ({w_tick['status_label']})** | "
-            f"Click 'Scan Now' to override or toggle off lock in sidebar | Last: `{st.session_state.last_scan_time}`"
+def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
+    """
+    Builds an interactive candlestick chart with:
+      - CHoCH and BOS horizontal structure levels
+      - Fibonacci 0.618 - 0.786 Golden Pocket zone
+      - Deep Discount / Premium FVG box
+      - Green shaded Reward Zone (Entry -> TP)
+      - Red shaded Risk Zone (Entry -> SL)
+      - Projected future path & next-candle scenario
+    """
+    df: pd.DataFrame = item["df"].tail(95).copy().reset_index(drop=True)
+    smc: dict = item["smc"]
+    fig = go.Figure()
+
+    # 1. Historical Candlesticks
+    fig.add_trace(
+        go.Candlestick(
+            x=df["open_time"],
+            open=df["open"],
+            high=df["high"],
+            low=df["low"],
+            close=df["close"],
+            name="Price",
+            increasing_line_color="#10b981",
+            decreasing_line_color="#ef4444",
         )
-        return
-
-    remaining = int((st.session_state.next_scan_dt - now_tick).total_seconds())
-    if remaining <= 0:
-        st.session_state.force_rescan = True
-        st.rerun(scope="app")
-
-    if st.session_state.has_active_signal:
-        mins, secs = divmod(remaining, 60)
-        st.success(
-            f"✅ **SIGNAL ACTIVE** — Resting `{mins:02d}:{secs:02d}` before re-check | "
-            f"Last: `{st.session_state.last_scan_time}`"
-        )
-    else:
-        st.info(
-            f"🎯 **HUNTING IN WINDOW** — Next scan in `{remaining}s` | "
-            f"Last: `{st.session_state.last_scan_time}`"
-        )
-
-
-render_live_timer()
-st.divider()
-# ==============================================================================
-# ACTIVE SIGNAL CARDS (DATA-DRIVEN TARGETS & NEXT-MOVE FORECAST)
-# ==============================================================================
-df_display = st.session_state.last_scan_df
-
-if df_display.empty:
-    st.info(
-        "No scan results yet. Auto-hunt will run automatically during favorable PKT windows "
-        "(**02:05 PM – 03:15 PM** and **08:05 PM – 09:30 PM PKT**), or click **🔍 Scan Now** to test immediately."
     )
-else:
-    active_signals = df_display[df_display["status"] == "ACTIVE SIGNAL"]
-    watchlist_signals = df_display[df_display["status"] == "WATCHLIST"]
 
-    st.subheader(f"🚨 High-Probability Active Signals ({len(active_signals)})")
-
-    if active_signals.empty:
-        st.caption(
-            f"No coin currently meets the **{min_score}+** score threshold on closed 1H/4H candles. "
-            "Check Near-Miss Watchlist or Market Matrix below."
+    if not smc or not smc.get("valid"):
+        fig.update_layout(
+            template="plotly_dark",
+            height=480,
+            xaxis_rangeslider_visible=False,
+            title=f"{item['symbol']} ({timeframe}) — No Active CHoCH + BOS + Fib Setup",
         )
+        return fig
+
+    step = _tf_delta(timeframe)
+    t_start = df["open_time"].iloc[0]
+    t_last = df["open_time"].iloc[-1]
+    t_future_1 = t_last + step
+    t_future_mid = t_last + step * 4
+    t_future_end = t_last + step * 10
+
+    entry = float(smc["entry"])
+    sl = float(smc["sl"])
+    tp = float(smc["tp"])
+    tp2 = float(smc["tp2"])
+    fib_618 = float(smc["fib_618"])
+    fib_786 = float(smc["fib_786"])
+    choch_lvl = float(smc["choch_level"])
+    bos_lvl = float(smc["bos_level"])
+    live_price = float(smc["live_price"])
+    direction = smc["direction"]
+
+    # 2. Fibonacci 0.618 - 0.786 Golden Pocket Band
+    fig.add_hrect(
+        y0=min(fib_618, fib_786),
+        y1=max(fib_618, fib_786),
+        fillcolor="rgba(245, 158, 11, 0.14)",
+        line_width=1,
+        line_dash="dot",
+        line_color="rgba(245, 158, 11, 0.7)",
+        annotation_text="Fib 0.618–0.786 Golden Pocket",
+        annotation_position="top left",
+    )
+
+    # 3. Deep Discount / Premium FVG Box
+    if smc.get("fvg"):
+        fvg = smc["fvg"]
+        fig.add_shape(
+            type="rect",
+            x0=t_start,
+            x1=t_future_end,
+            y0=fvg["low"],
+            y1=fvg["high"],
+            fillcolor="rgba(59, 130, 246, 0.16)",
+            line=dict(color="rgba(96, 165, 250, 0.75)", width=1, dash="dash"),
+        )
+        fig.add_annotation(
+            x=t_last,
+            y=fvg["high"],
+            text="Deep FVG",
+            showarrow=False,
+            font=dict(color="#93c5fd", size=11),
+            xanchor="right",
+            yanchor="bottom",
+        )
+
+    # 4. CHoCH & BOS Structure Lines
+    fig.add_hline(
+        y=choch_lvl,
+        line_dash="dash",
+        line_color="#a855f7",
+        line_width=1.4,
+        annotation_text=f"CHoCH ({choch_lvl:.5g})",
+        annotation_position="bottom left",
+    )
+    fig.add_hline(
+        y=bos_lvl,
+        line_dash="dash",
+        line_color="#38bdf8",
+        line_width=1.4,
+        annotation_text=f"BOS ({bos_lvl:.5g})",
+        annotation_position="top left",
+    )
+
+    # 5. Shaded GREEN Reward Zone (Entry -> TP) & RED Risk Zone (Entry -> SL)
+    fig.add_shape(
+        type="rect",
+        x0=t_last,
+        x1=t_future_end,
+        y0=min(entry, tp),
+        y1=max(entry, tp),
+        fillcolor="rgba(16, 185, 129, 0.24)",
+        line=dict(color="#10b981", width=1.5),
+    )
+    fig.add_shape(
+        type="rect",
+        x0=t_last,
+        x1=t_future_end,
+        y0=min(entry, sl),
+        y1=max(entry, sl),
+        fillcolor="rgba(239, 68, 68, 0.24)",
+        line=dict(color="#ef4444", width=1.5),
+    )
+
+    # 6. Entry, SL, TP, TP2 Horizontal Price Lines across Projected Zone
+    for lvl, label, clr in [
+        (entry, f"ENTRY {entry:.5g}", "#facc15"),
+        (sl, f"SL {sl:.5g}", "#f87171"),
+        (tp, f"TP1 {tp:.5g}", "#34d399"),
+        (tp2, f"TP2 {tp2:.5g}", "#6ee7b7"),
+    ]:
+        fig.add_shape(
+            type="line",
+            x0=t_last,
+            x1=t_future_end,
+            y0=lvl,
+            y1=lvl,
+            line=dict(color=clr, width=2 if "ENTRY" in label else 1.5, dash="solid" if "ENTRY" in label else "dot"),
+        )
+        fig.add_annotation(
+            x=t_future_end,
+            y=lvl,
+            text=label,
+            showarrow=False,
+            font=dict(color=clr, size=11),
+            xanchor="left",
+        )
+
+    # 7. Projected Next-Candle & Pullback-to-Target Path
+    in_zone = item["status"] == "ENTER NOW (IN ZONE)"
+    if in_zone:
+        next_open = live_price
+        next_close = live_price + (tp - live_price) * 0.28
+        path_x = [t_last, t_future_1, t_future_end]
+        path_y = [live_price, next_close, tp]
     else:
-        cols = st.columns(min(len(active_signals), 2))
-        for idx, (_, row) in enumerate(active_signals.iterrows()):
-            card_col = cols[idx % 2]
-            is_long = row["side"] == "LONG"
-            badge = "🟢 LONG" if is_long else "🔴 SHORT"
+        next_open = live_price
+        next_close = live_price + (entry - live_price) * 0.45
+        path_x = [t_last, t_future_1, t_future_mid, t_future_end]
+        path_y = [live_price, next_close, entry, tp]
 
-            with card_col:
-                with st.container(border=True):
-                    c1, c2 = st.columns([2.2, 1.3])
-                    with c1:
-                        st.markdown(f"### {row['symbol']} — {badge}")
-                        st.caption(f"Setup: **{row['setup']}** | Patterns: **{row['patterns']}**")
-                    with c2:
-                        st.metric("Signal Score", f"{row['score']}/100", f"{row['rr']}x R:R")
+    # Projected Next Candle (Ghost Candle)
+    nc_high = max(next_open, next_close) * 1.0015
+    nc_low = min(next_open, next_close) * 0.9985
+    fig.add_trace(
+        go.Candlestick(
+            x=[t_future_1],
+            open=[next_open],
+            high=[nc_high],
+            low=[nc_low],
+            close=[next_close],
+            name="Projected Next Candle",
+            increasing_line_color="rgba(52, 211, 153, 0.65)",
+            decreasing_line_color="rgba(251, 191, 36, 0.75)",
+        )
+    )
 
-                    m1, m2, m3 = st.columns(3)
-                    m1.metric("Entry Price", fmt_price(row["price"]))
-                    m2.metric(
-                        "Data-Driven TP",
-                        fmt_price(row["tp"]),
-                        f"+{row['tp_pct']}% (+${row['est_profit']})",
-                    )
-                    m3.metric(
-                        "Data-Driven SL",
-                        fmt_price(row["sl"]),
-                        f"-{row['sl_pct']}% (-${row['est_loss']})",
-                        delta_color="inverse",
-                    )
+    fig.add_trace(
+        go.Scatter(
+            x=path_x,
+            y=path_y,
+            mode="lines+markers",
+            name="Projected SMC Path",
+            line=dict(color="#facc15", width=2, dash="dash"),
+            marker=dict(size=7, color="#facc15"),
+        )
+    )
 
-                    st.info(f"🔮 **What's Possible Next:** {row['forecast']}")
-                    st.caption(
-                        f"Est. Hold: **{row['est_time']}** | RVOL: **{row['rvol']}x** | "
-                        f"ADX: **{row['adx']}** | RSI: **{row['rsi']}**  \n"
-                        f"_{row['note']}_"
-                    )
+    fig.update_layout(
+        template="plotly_dark",
+        height=540,
+        margin=dict(l=12, r=95, t=42, b=18),
+        xaxis_rangeslider_visible=False,
+        title=f"{item['symbol']} ({timeframe}) — {direction} | {item['status']} | R:R 1:{item['rr']}",
+        legend=dict(orientation="h", yanchor="bottom", y=1.02, xanchor="right", x=1),
+    )
+    return fig
+def main() -> None:
+    now_pkt = datetime.now(PKT_TZ).strftime("%I:%M:%S %p PKT")
+    st.title("📐 SMC Trading Bot — CHoCH + BOS + Fib (0.618–0.786) & Deep FVG")
+    st.caption(f"Live Structure & Limit-Zone Scanner • Updated {now_pkt}")
 
-    if not watchlist_signals.empty:
-        with st.expander(f"👀 Near-Miss Watchlist (Forming Setups Below {min_score} Score — {len(watchlist_signals)})", expanded=False):
-            for _, wrow in watchlist_signals.iterrows():
-                st.markdown(
-                    f"**{wrow['symbol']}** ({wrow['side']} | `{wrow['setup']}` | Score: **{wrow['score']}**) — "
-                    f"Patterns: `{wrow['patterns']}` | {wrow['forecast']}"
-                )
+    # ---------------- SIDEBAR CONTROLS ----------------
+    with st.sidebar:
+        st.header("⚙️ SMC Scanner Settings")
+        timeframe = st.selectbox(
+            "Chart Timeframe",
+            options=["15m", "1h", "4h"],
+            index=1,
+            help="1H and 4H produce cleaner CHoCH + BOS structures with fewer fakeouts.",
+        )
+
+        st.subheader("💰 Risk, Margin & Leverage")
+        account_balance = st.number_input(
+            "Account Balance ($ USDT)",
+            min_value=10.0,
+            max_value=1_000_000.0,
+            value=500.0,
+            step=50.0,
+        )
+        risk_pct = st.slider(
+            "Risk Per Trade (%)",
+            min_value=0.5,
+            max_value=10.0,
+            value=2.0,
+            step=0.5,
+        )
+        leverage = st.select_slider(
+            "Leverage (x)",
+            options=[3, 5, 10, 15, 20, 25, 30],
+            value=10,
+        )
+
+        st.subheader("🪙 Pairs to Scan")
+        custom_coins_raw = st.text_area(
+            "Symbols (comma-separated)",
+            value=", ".join(DEFAULT_SMC_COINS),
+            height=110,
+        )
+        coins = [
+            c.strip().upper()
+            for c in custom_coins_raw.split(",")
+            if c.strip()
+        ]
+        if not coins:
+            coins = DEFAULT_SMC_COINS
+
+        show_all = st.checkbox("Show coins with no active structure", value=False)
+        scan_clicked = st.button("🔍 Scan SMC Structures", type="primary", use_container_width=True)
+
+    if "smc_results" not in st.session_state or scan_clicked:
+        with st.spinner(f"Scanning {len(coins)} pairs on {timeframe} for CHoCH + BOS + Fib 0.618–0.786..."):
+            st.session_state["smc_results"] = run_smc_scanner(
+                coins=coins,
+                timeframe=timeframe,
+                account_balance=float(account_balance),
+                risk_pct=float(risk_pct),
+                leverage=int(leverage),
+            )
+            st.session_state["smc_tf"] = timeframe
+
+    results = st.session_state.get("smc_results", [])
+    active_tf = st.session_state.get("smc_tf", timeframe)
+
+    valid_setups = [r for r in results if r.get("smc") and r["smc"].get("valid")]
+    in_zone_count = sum(1 for r in valid_setups if r["status"] == "ENTER NOW (IN ZONE)")
+    limit_count = sum(1 for r in valid_setups if r["status"] == "LIMIT ORDER READY")
+
+    # ---------------- TOP SUMMARY METRICS ----------------
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("Pairs Scanned", len(results))
+    m2.metric("Valid CHoCH+BOS+Fib", len(valid_setups))
+    m3.metric("Enter Now (In Zone)", in_zone_count)
+    m4.metric("Limit Orders Ready", limit_count)
 
     st.divider()
-    st.subheader("📊 Full Market Matrix & Next-Move Outlook")
 
-    table_df = df_display.copy()
-    table_df["Entry"] = table_df["price"].apply(lambda x: fmt_price(x) if x > 0 else "-")
-    table_df["TP (Target)"] = table_df.apply(
-        lambda r: f"{fmt_price(r['tp'])} (+{r['tp_pct']}%)" if r["tp"] > 0 else "-", axis=1
-    )
-    table_df["SL (Stop)"] = table_df.apply(
-        lambda r: f"{fmt_price(r['sl'])} (-{r['sl_pct']}%)" if r["sl"] > 0 else "-", axis=1
-    )
-    table_df["R:R"] = table_df["rr"].apply(lambda x: f"{x}x" if x > 0 else "-")
+    if not valid_setups:
+        st.info(
+            f"No completed CHoCH + BOS + Fib (0.618–0.786) setups found on **{active_tf}** right now. "
+            "Try switching the timeframe in the sidebar (`15m`, `1h`, or `4h`) or adding more pairs."
+        )
+    else:
+        st.subheader("🎯 Actionable SMC Trade Plans & Entry Timing")
 
-    show_cols = [
-        "symbol",
-        "status",
-        "side",
-        "setup",
-        "patterns",
-        "score",
-        "Entry",
-        "TP (Target)",
-        "SL (Stop)",
-        "R:R",
-        "est_time",
-        "forecast",
-    ]
-    rename_map = {
-        "symbol": "Pair",
-        "status": "Status",
-        "side": "Side",
-        "setup": "Setup",
-        "patterns": "Candle Patterns",
-        "score": "Score",
-        "est_time": "Est. Hold",
-        "forecast": "Possible Next Move (Data Analysis)",
-    }
+        for item in valid_setups:
+            status = item["status"]
+            if status == "ENTER NOW (IN ZONE)":
+                badge_cls = "badge-now"
+            elif status == "LIMIT ORDER READY":
+                badge_cls = "badge-limit"
+            else:
+                badge_cls = "badge-deep"
 
-    st.dataframe(
-        table_df[show_cols].rename(columns=rename_map),
-        width="stretch",
-        hide_index=True,
+            side_emoji = "🟢 LONG" if item["side"] == "LONG" else "🔴 SHORT"
+
+            st.markdown(
+                f"""
+                <div class="smc-card">
+                    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
+                        <span style="font-size:1.15rem; font-weight:800;">{item['symbol']} &nbsp;|&nbsp; {side_emoji}</span>
+                        <span>
+                            <span class="{badge_cls}">{status}</span>
+                            &nbsp; <strong>Score: {item['score']}/100</strong> &nbsp;|&nbsp; <code>{item['fvg_status']}</code>
+                        </span>
+                    </div>
+                    <p style="margin:8px 0 2px 0; color:#e5e7eb; font-size:0.96rem;">
+                        ⏰ <strong>When to Enter:</strong> {item['entry_timing']}
+                    </p>
+                </div>
+                """,
+                unsafe_allow_html=True,
+            )
+
+            c1, c2, c3, c4, c5, c6 = st.columns(6)
+            c1.metric("Live Price", f"{item['live_price']:.5g}")
+            c2.metric("Entry Price", f"{item['entry']:.5g}")
+            c3.metric("Stop Loss (SL)", f"{item['sl']:.5g}")
+            c4.metric("Take Profit (TP1)", f"{item['tp']:.5g}", delta=f"R:R 1:{item['rr']}")
+            c5.metric("Margin Required", f"${item['margin_usd']:.2f}", delta=f"{item['leverage']}x Lev")
+            c6.metric("Est. Profit / Risk", f"+${item['reward_usd']:.2f}", delta=f"-${item['risk_usd']:.2f} risk")
+
+        st.divider()
+
+        # ---------------- INTERACTIVE CHART WITH GREEN TP & RED SL ZONES ----------------
+        st.subheader("📊 SMC Structure, Golden Pocket & Projected Next-Candle Chart")
+        chart_symbols = [r["symbol"] for r in valid_setups]
+        selected_sym = st.selectbox("Select Setup to Visualize", options=chart_symbols, index=0)
+        chosen_item = next(r for r in valid_setups if r["symbol"] == selected_sym)
+
+        fig = build_smc_chart(chosen_item, active_tf)
+        st.plotly_chart(fig, use_container_width=True)
+
+        with st.expander("📐 Exact Fibonacci & Structure Levels"):
+            smc = chosen_item["smc"]
+            lvl_df = pd.DataFrame(
+                [
+                    {"Level": "CHoCH (Change of Character)", "Price": f"{smc['choch_level']:.6g}"},
+                    {"Level": "BOS (Break of Structure)", "Price": f"{smc['bos_level']:.6g}"},
+                    {"Level": "Fib 0.500 Equilibrium", "Price": f"{smc['fib_500']:.6g}"},
+                    {"Level": "Fib 0.618 Golden Pocket Top", "Price": f"{smc['fib_618']:.6g}"},
+                    {"Level": "Fib 0.705 OTE Midpoint", "Price": f"{smc['fib_705']:.6g}"},
+                    {"Level": "Fib 0.786 Deep Discount", "Price": f"{smc['fib_786']:.6g}"},
+                    {"Level": "Calculated Entry Price", "Price": f"{chosen_item['entry']:.6g}"},
+                    {"Level": "Structural Stop Loss (SL)", "Price": f"{chosen_item['sl']:.6g}"},
+                    {"Level": "Target 1 (TP1 - Swing High/Low)", "Price": f"{chosen_item['tp']:.6g}"},
+                    {"Level": "Target 2 (TP2 - -0.272 Fib Ext)", "Price": f"{chosen_item['tp2']:.6g}"},
+                ]
+            )
+            st.table(lvl_df)
+
+    # ---------------- FULL SCANNER SUMMARY TABLE ----------------
+    st.subheader("📋 Full Watchlist Scan Overview")
+    table_rows = results if show_all else (valid_setups if valid_setups else results)
+    df_table = pd.DataFrame(
+        [
+            {
+                "Symbol": r["symbol"],
+                "Status": r["status"],
+                "Side": r["side"],
+                "Live Price": round(r["live_price"], 6),
+                "Entry Price": round(r["entry"], 6) if r["entry"] else None,
+                "Stop Loss": round(r["sl"], 6) if r["sl"] else None,
+                "Take Profit": round(r["tp"], 6) if r["tp"] else None,
+                "R:R": f"1:{r['rr']}" if r["rr"] else "-",
+                "Margin ($)": r["margin_usd"] if r["margin_usd"] else None,
+                "Leverage": f"{r['leverage']}x",
+                "Zone Type": r["fvg_status"],
+                "Score": r["score"],
+            }
+            for r in table_rows
+        ]
     )
+    st.dataframe(df_table, use_container_width=True, hide_index=True)
+
+
+if __name__ == "__main__":
+    main()
