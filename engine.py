@@ -17,7 +17,11 @@ PKT_TZ = ZoneInfo("Asia/Karachi")
 DEFAULT_SMC_COINS = [
     "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT",
     "ADAUSDT", "AVAXUSDT", "SUIUSDT", "LINKUSDT", "LTCUSDT", "DOTUSDT",
+    "PEPEUSDT", "SHIBUSDT", "WIFUSDT", "ARBUSDT", "OPUSDT", "NEARUSDT",
+    "APTUSDT", "INJUSDT", "RENDERUSDT", "FETUSDT", "TONUSDT", "ATOMUSDT",
+    "UNIUSDT", "FILUSDT", "TIAUSDT", "SEIUSDT", "JUPUSDT", "AAVEUSDT",
 ]
+
 
 
 def make_session() -> requests.Session:
@@ -194,7 +198,7 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame) -> Dict[str, Any]:
     if df.empty or len(df) < 70:
         return {"valid": False}
 
-    pivots = find_fractal_pivots(df, left=3, right=3)
+    pivots = find_fractal_pivots(df, left=2, right=2)
     if len(pivots) < 6:
         return {"valid": False}
 
