@@ -22,6 +22,19 @@ DEFAULT_SMC_COINS = [
     "UNIUSDT", "FILUSDT", "TIAUSDT", "SEIUSDT", "JUPUSDT", "AAVEUSDT",
 ]
 
+def fmt_price(val: float) -> str:
+    """Formats crypto prices cleanly with full precision and no '...' truncation."""
+    if val is None or val == 0:
+        return "-"
+    av = abs(val)
+    if av >= 1000:
+        return f"{val:,.2f}"
+    if av >= 1:
+        return f"{val:.4f}".rstrip("0").rstrip(".")
+    if av >= 0.01:
+        return f"{val:.6f}".rstrip("0").rstrip(".")
+    return f"{val:.8f}".rstrip("0").rstrip(".")
+
 def make_session() -> requests.Session:
     session = requests.Session()
     retry = Retry(
@@ -32,10 +45,10 @@ def make_session() -> requests.Session:
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=16, pool_maxsize=16)
     session.mount("https://", adapter)
-    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Bot/2.0"})
+    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Bot/3.0"})
     return session
 
-def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", limit: int = 200) -> pd.DataFrame:
+def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", limit: int = 210) -> pd.DataFrame:
     base_coin = symbol[:-4] if symbol.endswith("USDT") else symbol
 
     # 1. OKX Perpetual Swap Public API
@@ -109,10 +122,6 @@ def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", l
     return pd.DataFrame()
 
 def get_4h_trend_bias(session: requests.Session, symbol: str, df_4h_override: Optional[pd.DataFrame] = None) -> str:
-    """
-    Determines macro 4H trend bias using EMA 50 vs EMA 200 and price location.
-    Returns 'BULLISH', 'BEARISH', or 'NEUTRAL'.
-    """
     df4 = df_4h_override if (df_4h_override is not None and not df_4h_override.empty) else fetch_klines(session, symbol, interval="4h", limit=210)
     if df4.empty or len(df4) < 60:
         return "NEUTRAL"
@@ -207,7 +216,7 @@ def find_deep_fvgs(
 def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str, Any]:
     """
     Detects Bullish or Bearish CHoCH -> BOS -> Fibonacci 0.618-0.786 Golden Pocket
-    with Deep Discount/Premium FVG alignment.
+    with Deep Discount/Premium FVG alignment and single Take Profit (TP) at swing liquidity.
     """
     if df.empty or len(df) < 70:
         return {"valid": False}
@@ -292,8 +301,7 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 zone_bot = fib_786
 
             sl_price = imp_low * 0.9975
-            tp1_price = imp_high
-            tp2_price = imp_high + 0.272 * leg_range
+            tp_price = imp_high
 
             if entry_price <= sl_price or live_price <= sl_price:
                 continue
@@ -318,8 +326,7 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 "zone_bot": zone_bot,
                 "entry": entry_price,
                 "sl": sl_price,
-                "tp": tp1_price,
-                "tp2": tp2_price,
+                "tp": tp_price,
                 "live_price": live_price,
             }
             break
@@ -389,8 +396,7 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 zone_bot = fib_618
 
             sl_price = imp_high * 1.0025
-            tp1_price = imp_low
-            tp2_price = imp_low - 0.272 * leg_range
+            tp_price = imp_low
 
             if entry_price >= sl_price or live_price >= sl_price:
                 continue
@@ -415,8 +421,7 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
                 "zone_bot": zone_bot,
                 "entry": entry_price,
                 "sl": sl_price,
-                "tp": tp1_price,
-                "tp2": tp2_price,
+                "tp": tp_price,
                 "live_price": live_price,
             }
             break
@@ -424,28 +429,26 @@ def detect_smc_choch_bos_fib(df: pd.DataFrame, pivot_bars: int = 2) -> Dict[str,
     return best_setup if best_setup else {"valid": False}
 def send_telegram_smc_alert(bot_token: str, chat_id: str, item: Dict[str, Any], timeframe: str) -> bool:
     """
-    Sends a formatted SMC CHoCH + BOS + Fib Golden Pocket alert to Telegram.
+    Sends a formatted single-TP SMC CHoCH + BOS + Fib Golden Pocket alert to Telegram.
     """
     if not bot_token or not chat_id:
         return False
 
     side_icon = "🟢 LONG" if item.get("side") == "LONG" else "🔴 SHORT"
     msg = (
-        f"📐 <b>SMC GOLDEN POCKET ALERT ({timeframe.upper()})</b>\n"
+        f"📐 <b>TOP SMC SIGNAL ({timeframe.upper()})</b>\n"
         f"Pair: <b>{item['symbol']}</b> | {side_icon}\n"
         f"Status: <b>{item['status']}</b>\n"
         f"4H Trend: <b>{item.get('trend_4h', 'N/A')}</b> | Score: <b>{item['score']}/100</b>\n\n"
         f"⏰ <b>Action:</b> {item['entry_timing']}\n\n"
-        f"• Live Price: <code>{item['live_price']:.6g}</code>\n"
-        f"• Entry Price: <code>{item['entry']:.6g}</code>\n"
-        f"• Stop Loss: <code>{item['sl']:.6g}</code>\n"
-        f"• TP1: <code>{item['tp']:.6g}</code> (R:R 1:{item['rr']})\n"
-        f"• TP2: <code>{item['tp2']:.6g}</code>\n"
-        f"• Margin: <b>${item['margin_usd']:.2f}</b> ({item['leverage']}x) | Risk: <b>${item['risk_usd']:.2f}</b>"
+        f"• Live Price: <code>{fmt_price(item['live_price'])}</code>\n"
+        f"• Entry Price: <code>{fmt_price(item['entry'])}</code>\n"
+        f"• Stop Loss (SL): <code>{fmt_price(item['sl'])}</code>\n"
+        f"• Take Profit (100% Exit): <code>{fmt_price(item['tp'])}</code> (R:R 1:{item['rr']})\n"
+        f"• Margin: <b>${item['margin_usd']:.2f}</b> ({item['leverage']}x) | Est. Profit: <b>+${item['reward_usd']:.2f}</b> (Risk: -${item['risk_usd']:.2f})"
     )
     tg_base = "https://" + "api.telegram.org"
     url = f"{tg_base}/bot{bot_token.strip()}/sendMessage"
-
     try:
         r = requests.post(
             url,
@@ -465,7 +468,7 @@ def analyze_smc_coin(
     leverage: int = 10,
     pivot_bars: int = 2,
     use_4h_filter: bool = True,
-    min_rr: float = 2.0,
+    min_rr: float = 1.4,
 ) -> Dict[str, Any]:
     base_empty = {
         "symbol": symbol,
@@ -478,7 +481,6 @@ def analyze_smc_coin(
         "entry": 0.0,
         "sl": 0.0,
         "tp": 0.0,
-        "tp2": 0.0,
         "rr": 0.0,
         "margin_usd": 0.0,
         "position_usd": 0.0,
@@ -509,7 +511,6 @@ def analyze_smc_coin(
         entry = float(smc["entry"])
         sl = float(smc["sl"])
         tp = float(smc["tp"])
-        tp2 = float(smc["tp2"])
         zone_top = float(smc["zone_top"])
         zone_bot = float(smc["zone_bot"])
 
@@ -517,11 +518,9 @@ def analyze_smc_coin(
         tp_dist_pct = abs(tp - entry) / max(entry, 1e-12)
         rr = round(tp_dist_pct / max(sl_dist_pct, 1e-6), 2)
 
-        # Check 4H Higher-Timeframe Trend Bias
         df_4h_pre = df if timeframe == "4h" else None
         trend_4h = get_4h_trend_bias(session, symbol, df_4h_override=df_4h_pre)
 
-        # Filter 1: Minimum Risk:Reward check
         if rr < min_rr:
             out = dict(base_empty)
             out["status"] = f"FILTERED (R:R 1:{rr} < {min_rr})"
@@ -532,12 +531,10 @@ def analyze_smc_coin(
             out["entry"] = entry
             out["sl"] = sl
             out["tp"] = tp
-            out["tp2"] = tp2
             out["rr"] = rr
             out["df"] = df
             return out
 
-        # Filter 2: 4H Higher-Timeframe Trend Alignment
         if use_4h_filter:
             if direction == "LONG" and trend_4h != "BULLISH":
                 out = dict(base_empty)
@@ -549,7 +546,6 @@ def analyze_smc_coin(
                 out["entry"] = entry
                 out["sl"] = sl
                 out["tp"] = tp
-                out["tp2"] = tp2
                 out["rr"] = rr
                 out["df"] = df
                 return out
@@ -563,12 +559,11 @@ def analyze_smc_coin(
                 out["entry"] = entry
                 out["sl"] = sl
                 out["tp"] = tp
-                out["tp2"] = tp2
                 out["rr"] = rr
                 out["df"] = df
                 return out
 
-        # Risk-based Margin & Leverage sizing
+        # Risk-based Margin & Leverage sizing strictly for single TP
         risk_usd = round(account_balance * (risk_pct / 100.0), 2)
         raw_position_usd = risk_usd / max(sl_dist_pct, 0.002)
         max_position_usd = account_balance * leverage * 0.90
@@ -583,36 +578,36 @@ def analyze_smc_coin(
         if in_zone:
             status = "ENTER NOW (IN ZONE)"
             entry_timing = (
-                f"ACTIVE NOW: Price ({live_price:.5g}) is inside the 0.618–0.786 Fib + FVG zone. "
-                f"Enter {direction} around {entry:.5g}."
+                f"ACTIVE NOW: Price ({fmt_price(live_price)}) is inside the 0.618–0.786 Fib + FVG zone. "
+                f"Enter {direction} around {fmt_price(entry)}."
             )
         elif direction == "LONG" and live_price > zone_top:
             status = "LIMIT ORDER READY"
             entry_timing = (
                 f"WAIT FOR PULLBACK ({abs(dist_to_entry_pct):.2f}% lower): Do NOT chase top. "
-                f"Place Buy Limit at {entry:.5g} (0.618–0.786 Fib + Deep FVG)."
+                f"Place Buy Limit at {fmt_price(entry)} (0.618–0.786 Fib + Deep FVG)."
             )
         elif direction == "SHORT" and live_price < zone_bot:
             status = "LIMIT ORDER READY"
             entry_timing = (
                 f"WAIT FOR RALLY ({abs(dist_to_entry_pct):.2f}% higher): Do NOT chase bottom. "
-                f"Place Sell Limit at {entry:.5g} (0.618–0.786 Fib + Deep FVG)."
+                f"Place Sell Limit at {fmt_price(entry)} (0.618–0.786 Fib + Deep FVG)."
             )
         else:
             status = "DEEP RETRACEMENT"
             entry_timing = (
                 f"DEEP ZONE ({abs(dist_to_entry_pct):.2f}% from ideal entry): "
-                f"Look for rejection candle near {entry:.5g} before SL {sl:.5g}."
+                f"Look for rejection candle near {fmt_price(entry)} before SL {fmt_price(sl)}."
             )
 
         score = 60
         if smc.get("fvg") is not None:
             score += 18 if smc["fvg"].get("overlaps_gp") else 10
-        if rr >= 3.0:
+        if rr >= 2.5:
             score += 14
-        elif rr >= 2.2:
-            score += 9
         elif rr >= 1.8:
+            score += 9
+        elif rr >= 1.4:
             score += 5
         if in_zone:
             score += 8
@@ -628,7 +623,6 @@ def analyze_smc_coin(
             "entry": entry,
             "sl": sl,
             "tp": tp,
-            "tp2": tp2,
             "rr": rr,
             "margin_usd": margin_usd,
             "position_usd": position_usd,
@@ -657,7 +651,7 @@ def run_smc_scanner(
     leverage: int = 10,
     pivot_bars: int = 2,
     use_4h_filter: bool = True,
-    min_rr: float = 2.0,
+    min_rr: float = 1.4,
 ) -> List[Dict[str, Any]]:
     session = make_session()
     results: List[Dict[str, Any]] = []
@@ -684,16 +678,16 @@ def run_smc_scanner(
     def _rank(r: Dict[str, Any]) -> tuple:
         st_val = r.get("status", "")
         if st_val == "ENTER NOW (IN ZONE)":
-            return (0, -r.get("score", 0))
+            return (0, -r.get("score", 0), -r.get("rr", 0))
         if st_val == "LIMIT ORDER READY":
-            return (1, -r.get("score", 0))
+            return (1, -r.get("score", 0), -r.get("rr", 0))
         if st_val == "DEEP RETRACEMENT":
-            return (2, -r.get("score", 0))
+            return (2, -r.get("score", 0), -r.get("rr", 0))
         if st_val.startswith("FILTERED"):
-            return (3, -r.get("rr", 0))
+            return (3, -r.get("rr", 0), 0)
         if st_val == "NO STRUCTURE":
-            return (4, 0)
-        return (5, 0)
+            return (4, 0, 0)
+        return (5, 0, 0)
 
     results.sort(key=_rank)
     return results
