@@ -196,7 +196,11 @@ with st.sidebar:
 
     st.divider()
     st.subheader("⏱️ Auto-Scan & Alerts")
-    auto_refresh = st.toggle("Live Auto-Scan", key="is_scanning_active")
+        auto_refresh = st.toggle("Live Auto-Scan", value=st.session_state.is_scanning_active)
+    if auto_refresh != st.session_state.is_scanning_active:
+        st.session_state.is_scanning_active = auto_refresh
+        st.rerun()
+
     enable_tg = st.toggle("Send Telegram Alerts", value=True)
     alert_only_enter_now = st.toggle("Telegram Only on 'ENTER NOW'", value=False)
     enable_sound = st.toggle("Play Sound on New Setup", value=True)
