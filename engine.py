@@ -36,171 +36,193 @@ NON_CRYPTO_BASES = {
     "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "USOIL", "UKOIL", "WTI", "BRENT",
 }
 
+
 def fmt_price(val: float) -> str:
     """Formats crypto prices cleanly with full precision and no truncation."""
     if val is None or val == 0:
         return "-"
     av = abs(val)
     if av >= 1000:
-        return f"{val:,.2f}"
+        return f"${val:,.2f}"
     if av >= 1:
-        return f"{val:.4f}".rstrip("0").rstrip(".")
+        return f"${val:,.4f}"
     if av >= 0.01:
-        return f"{val:.6f}".rstrip("0").rstrip(".")
-    return f"{val:.8f}".rstrip("0").rstrip(".")
+        return f"${val:,.5f}"
+    return f"${val:,.6f}"
+
 
 def make_session() -> requests.Session:
-    session = requests.Session()
-    retry = Retry(
-        total=1,
-        backoff_factor=0.15,
-        status_forcelist=(429, 500, 502, 503, 504),
-        allowed_methods=("GET", "POST"),
-    )
-    adapter = HTTPAdapter(max_retries=retry, pool_connections=24, pool_maxsize=24)
-    session.mount("https://", adapter)
-    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Institutional-Bot/8.0"})
-    return session
+    s = requests.Session()
+    retry = Retry(total=2, backoff_factor=0.25, status_forcelist=[429, 500, 502, 503, 504])
+    adapter = HTTPAdapter(max_retries=retry, pool_connections=20, pool_maxsize=20)
+    s.mount("https://", adapter)
+    s.headers.update({"User-Agent": "Mozilla/5.0 (SMC-Liquidity-Scanner)"})
+    return s
 
-def fetch_top_liquid_usdt_pairs(limit: int = 120) -> List[str]:
+
+def fetch_all_market_coins(limit: int = 0) -> List[str]:
     """
-    Fetches the top N highest-volume 24/7 native crypto USDT perpetual pairs from OKX
-    (or Gate.io fallback), excluding tokenized stock/forex/commodity perpetuals.
+    Fetches all active crypto USDT perpetual pairs sorted by 24h volume
+    (Gate.io Futures primary, OKX Swaps fallback), excluding stocks/forex/metals.
     """
     session = make_session()
+    ranked: List[tuple[str, float]] = []
+
     try:
-        r = session.get(OKX_TICKERS_URL, params={"instType": "SWAP"}, timeout=7)
+        r = session.get(GATE_TICKERS_URL, timeout=10)
         if r.status_code == 200:
-            rows = r.json().get("data", [])
-            usdt_rows = []
-            for item in rows:
-                inst_id = str(item.get("instId", ""))
-                if inst_id.endswith("-USDT-SWAP"):
-                    base = inst_id.replace("-USDT-SWAP", "")
-                    if not base.isalnum() or base in NON_CRYPTO_BASES:
+            for item in r.json():
+                contract = str(item.get("contract", ""))
+                if not contract.endswith("_USDT"):
+                    continue
+                base = contract.replace("_USDT", "").upper()
+                if base in NON_CRYPTO_BASES or any(ch.isdigit() for ch in base[:1]):
+                    continue
+                vol_usd = float(item.get("volume_24h_settle") or item.get("volume_24h_quote") or 0.0)
+                if vol_usd >= 250_000:
+                    ranked.append((f"{base}USDT", vol_usd))
+    except Exception:
+        pass
+
+    if not ranked:
+        try:
+            r = session.get(OKX_TICKERS_URL, params={"instType": "SWAP"}, timeout=10)
+            if r.status_code == 200:
+                for item in r.json().get("data", []):
+                    inst_id = str(item.get("instId", ""))
+                    if not inst_id.endswith("-USDT-SWAP"):
                         continue
-                    try:
-                        vol_usdt = float(item.get("volCcy24h", 0)) * float(item.get("last", 0))
-                    except Exception:
-                        vol_usdt = 0.0
-                    usdt_rows.append((f"{base}USDT", vol_usdt))
-            usdt_rows.sort(key=lambda x: x[1], reverse=True)
-            if len(usdt_rows) >= 40:
-                return [sym for sym, _ in usdt_rows[:limit]]
-    except Exception:
-        pass
+                    base = inst_id.replace("-USDT-SWAP", "").upper()
+                    if base in NON_CRYPTO_BASES:
+                        continue
+                    vol_usd = float(item.get("volCcy24h") or 0.0) * float(item.get("last") or 0.0)
+                    if vol_usd >= 250_000:
+                        ranked.append((f"{base}USDT", vol_usd))
+        except Exception:
+            pass
 
-    try:
-        r = session.get(GATE_TICKERS_URL, timeout=7)
-        if r.status_code == 200:
-            rows = r.json()
-            if isinstance(rows, list):
-                gate_rows = []
-                for item in rows:
-                    c = str(item.get("contract", ""))
-                    if c.endswith("_USDT"):
-                        base = c.replace("_USDT", "")
-                        if not base.isalnum() or base in NON_CRYPTO_BASES:
-                            continue
-                        try:
-                            vol = float(item.get("volume_24h_quote", 0))
-                        except Exception:
-                            vol = 0.0
-                        gate_rows.append((f"{base}USDT", vol))
-                gate_rows.sort(key=lambda x: x[1], reverse=True)
-                if len(gate_rows) >= 40:
-                    return [sym for sym, _ in gate_rows[:limit]]
-    except Exception:
-        pass
+    if not ranked:
+        return list(DEFAULT_SMC_COINS)
 
-    return DEFAULT_SMC_COINS
+    ranked.sort(key=lambda x: x[1], reverse=True)
+    seen = set()
+    coins: List[str] = []
+    for sym, _ in ranked:
+        if sym not in seen:
+            seen.add(sym)
+            coins.append(sym)
+
+    return coins[:limit] if limit > 0 else coins
+
+
+def _normalize_df(rows: List[Dict[str, Any]]) -> pd.DataFrame:
+    if not rows:
+        return pd.DataFrame()
+    df = pd.DataFrame(rows)
+    df = df.sort_values("open_time").drop_duplicates("open_time").reset_index(drop=True)
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    return df
+
 
 def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", limit: int = 210) -> pd.DataFrame:
-    base_coin = symbol[:-4] if symbol.endswith("USDT") else symbol
+    """Fetches OHLCV candles from Gate.io Futures -> OKX Swaps -> MEXC Spot fallback."""
+    base = symbol.replace("USDT", "").upper()
 
-    okx_map = {"15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}
-    okx_inst = f"{base_coin}-USDT-SWAP"
+    # 1. Gate.io Futures
     try:
-        r = session.get(
-            OKX_CANDLES_URL,
-            params={"instId": okx_inst, "bar": okx_map.get(interval, "1H"), "limit": str(min(limit, 300))},
-            timeout=5,
-        )
+        gate_sym = f"{base}_USDT"
+        r = session.get(GATE_CANDLES_URL, params={"contract": gate_sym, "interval": interval, "limit": limit}, timeout=7)
         if r.status_code == 200:
-            rows = r.json().get("data", [])
-            if len(rows) >= 60:
-                rows = list(reversed(rows))
-                df = pd.DataFrame(
-                    rows,
-                    columns=["open_time", "open", "high", "low", "close", "volume", "volCcy", "volCcyQuote", "confirm"],
-                )
-                for c in ["open", "high", "low", "close", "volume"]:
-                    df[c] = df[c].astype(float)
-                df["open_time"] = pd.to_datetime(df["open_time"].astype(np.int64), unit="ms", utc=True).dt.tz_convert(PKT_TZ)
-                return df[["open_time", "open", "high", "low", "close", "volume"]]
+            data = r.json()
+            if isinstance(data, list) and len(data) >= 40:
+                rows = [
+                    {
+                        "open_time": pd.to_datetime(int(c["t"]), unit="s", utc=True).tz_convert(PKT_TZ),
+                        "open": float(c["o"]),
+                        "high": float(c["h"]),
+                        "low": float(c["l"]),
+                        "close": float(c["c"]),
+                        "volume": float(c.get("v", 0.0)),
+                    }
+                    for c in data
+                ]
+                df = _normalize_df(rows)
+                if len(df) >= 40:
+                    return df
     except Exception:
         pass
 
-    gate_contract = f"{base_coin}_USDT"
+    # 2. OKX Swaps
     try:
-        r = session.get(
-            GATE_CANDLES_URL,
-            params={"contract": gate_contract, "interval": interval, "limit": min(limit, 200)},
-            timeout=5,
-        )
+        okx_bar_map = {"15m": "15m", "1h": "1H", "4h": "4H"}
+        okx_bar = okx_bar_map.get(interval, "1H")
+        okx_inst = f"{base}-USDT-SWAP"
+        r = session.get(OKX_CANDLES_URL, params={"instId": okx_inst, "bar": okx_bar, "limit": str(min(limit, 300))}, timeout=7)
         if r.status_code == 200:
-            rows = r.json()
-            if isinstance(rows, list) and len(rows) >= 60:
-                df = pd.DataFrame(rows)
-                df["open_time"] = pd.to_datetime(df["t"].astype(np.int64), unit="s", utc=True).dt.tz_convert(PKT_TZ)
-                df["open"] = df["o"].astype(float)
-                df["high"] = df["h"].astype(float)
-                df["low"] = df["l"].astype(float)
-                df["close"] = df["c"].astype(float)
-                df["volume"] = df["v"].astype(float)
-                return df[["open_time", "open", "high", "low", "close", "volume"]]
+            raw = r.json().get("data", [])
+            if len(raw) >= 40:
+                rows = [
+                    {
+                        "open_time": pd.to_datetime(int(c[0]), unit="ms", utc=True).tz_convert(PKT_TZ),
+                        "open": float(c[1]),
+                        "high": float(c[2]),
+                        "low": float(c[3]),
+                        "close": float(c[4]),
+                        "volume": float(c[5]),
+                    }
+                    for c in raw
+                ]
+                df = _normalize_df(rows)
+                if len(df) >= 40:
+                    return df
     except Exception:
         pass
 
-    mexc_map = {"15m": "15m", "1h": "60m", "4h": "4h", "1d": "1d"}
+    # 3. MEXC Spot fallback
     try:
-        r = session.get(
-            MEXC_KLINES_URL,
-            params={"symbol": symbol, "interval": mexc_map.get(interval, "60m"), "limit": min(limit, 200)},
-            timeout=5,
-        )
+        mexc_map = {"15m": "15m", "1h": "60m", "4h": "4h"}
+        mexc_int = mexc_map.get(interval, "60m")
+        r = session.get(MEXC_KLINES_URL, params={"symbol": f"{base}USDT", "interval": mexc_int, "limit": limit}, timeout=7)
         if r.status_code == 200:
             raw = r.json()
-            if isinstance(raw, list) and len(raw) >= 60:
-                df = pd.DataFrame(
-                    raw,
-                    columns=["open_time", "open", "high", "low", "close", "volume", "close_time", "quote_vol"],
-                )
-                for c in ["open", "high", "low", "close", "volume"]:
-                    df[c] = df[c].astype(float)
-                df["open_time"] = pd.to_datetime(df["open_time"].astype(np.int64), unit="ms", utc=True).dt.tz_convert(PKT_TZ)
-                return df[["open_time", "open", "high", "low", "close", "volume"]]
+            if isinstance(raw, list) and len(raw) >= 40:
+                rows = [
+                    {
+                        "open_time": pd.to_datetime(int(c[0]), unit="ms", utc=True).tz_convert(PKT_TZ),
+                        "open": float(c[1]),
+                        "high": float(c[2]),
+                        "low": float(c[3]),
+                        "close": float(c[4]),
+                        "volume": float(c[5]),
+                    }
+                    for c in raw
+                ]
+                df = _normalize_df(rows)
+                if len(df) >= 40:
+                    return df
     except Exception:
         pass
 
     return pd.DataFrame()
-
 def find_fractal_pivots(df: pd.DataFrame, left: int = 2, right: int = 2) -> List[Dict[str, Any]]:
-    pivots: List[Dict[str, Any]] = []
+    """Detects alternating Swing Highs and Swing Lows using fractal lookback."""
     highs = df["high"].values
     lows = df["low"].values
-    n = len(df) - 1
+    n = len(df)
+    raw: List[Dict[str, Any]] = []
 
     for i in range(left, n - right):
         win_h = highs[i - left : i + right + 1]
         win_l = lows[i - left : i + right + 1]
         if highs[i] == np.max(win_h) and np.sum(win_h == highs[i]) == 1:
-            pivots.append({"idx": i, "type": "HIGH", "price": float(highs[i])})
+            raw.append({"idx": i, "type": "HIGH", "price": float(highs[i])})
         elif lows[i] == np.min(win_l) and np.sum(win_l == lows[i]) == 1:
-            pivots.append({"idx": i, "type": "LOW", "price": float(lows[i])})
+            raw.append({"idx": i, "type": "LOW", "price": float(lows[i])})
 
     cleaned: List[Dict[str, Any]] = []
-    for p in pivots:
+    for p in raw:
         if not cleaned:
             cleaned.append(p)
         elif cleaned[-1]["type"] == p["type"]:
@@ -212,29 +234,37 @@ def find_fractal_pivots(df: pd.DataFrame, left: int = 2, right: int = 2) -> List
             cleaned.append(p)
     return cleaned
 
-def get_4h_context(session: requests.Session, symbol: str, df_4h_override: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
-    df4 = df_4h_override if (df_4h_override is not None and not df_4h_override.empty) else fetch_klines(session, symbol, interval="4h", limit=210)
-    if df4.empty or len(df4) < 60:
+
+def get_4h_context(session: requests.Session, symbol: str) -> Dict[str, Any]:
+    """Determines 4H market structure bias and external liquidity swing highs/lows."""
+    df4 = fetch_klines(session, symbol, interval="4h", limit=120)
+    if df4.empty or len(df4) < 30:
         return {"bias": "NEUTRAL", "ext_highs": [], "ext_lows": []}
 
-    closes = df4["close"]
-    ema50 = float(closes.ewm(span=50, adjust=False).mean().iloc[-1])
-    ema200 = float(closes.ewm(span=min(200, len(df4)), adjust=False).mean().iloc[-1])
-    last_close = float(closes.iloc[-1])
+    piv4 = find_fractal_pivots(df4, left=3, right=3)
+    highs_4 = [p["price"] for p in piv4 if p["type"] == "HIGH"]
+    lows_4 = [p["price"] for p in piv4 if p["type"] == "LOW"]
 
-    if (last_close > ema50 and ema50 >= ema200) or (last_close > ema200 and last_close > ema50):
-        bias = "BULLISH"
-    elif (last_close < ema50 and ema50 <= ema200) or (last_close < ema200 and last_close < ema50):
-        bias = "BEARISH"
-    else:
-        bias = "NEUTRAL"
+    bias = "NEUTRAL"
+    if len(highs_4) >= 2 and len(lows_4) >= 2:
+        if highs_4[-1] > highs_4[-2] and lows_4[-1] > lows_4[-2]:
+            bias = "BULLISH"
+        elif highs_4[-1] < highs_4[-2] and lows_4[-1] < lows_4[-2]:
+            bias = "BEARISH"
+        else:
+            ema50 = float(df4["close"].ewm(span=50, adjust=False).mean().iloc[-1])
+            last_c = float(df4["close"].iloc[-1])
+            bias = "BULLISH" if last_c > ema50 else "BEARISH"
 
-    pivs_4h = find_fractal_pivots(df4, left=3, right=3)
-    ext_highs = sorted([p["price"] for p in pivs_4h if p["type"] == "HIGH"])
-    ext_lows = sorted([p["price"] for p in pivs_4h if p["type"] == "LOW"], reverse=True)
-    return {"bias": bias, "ext_highs": ext_highs, "ext_lows": ext_lows}
+    return {
+        "bias": bias,
+        "ext_highs": sorted(highs_4[-4:]),
+        "ext_lows": sorted(lows_4[-4:], reverse=True),
+    }
 
-def compute_volume_poc(df: pd.DataFrame, start_idx: int, end_idx: int, bins: int = 28) -> Optional[float]:
+
+def compute_volume_poc(df: pd.DataFrame, start_idx: int, end_idx: int, bins: int = 24) -> Optional[float]:
+    """Calculates the high-volume Point of Control (PoC) across an impulse leg."""
     sub = df.iloc[max(0, start_idx) : min(len(df), end_idx + 1)]
     if len(sub) < 4:
         return None
@@ -244,74 +274,65 @@ def compute_volume_poc(df: pd.DataFrame, start_idx: int, end_idx: int, bins: int
         return None
 
     edges = np.linspace(lo, hi, bins + 1)
-    vol_hist = np.zeros(bins, dtype=float)
-    typical = (sub["high"].values + sub["low"].values + sub["close"].values) / 3.0
+    vol_bins = np.zeros(bins)
+    mids = ((sub["high"] + sub["low"] + sub["close"]) / 3.0).values
     vols = sub["volume"].values
 
-    bin_idxs = np.clip(np.digitize(typical, edges) - 1, 0, bins - 1)
-    for b, v in zip(bin_idxs, vols):
-        vol_hist[b] += float(v)
+    for px, v in zip(mids, vols):
+        b = int((px - lo) / (hi - lo) * bins)
+        b = min(max(b, 0), bins - 1)
+        vol_bins[b] += v
 
-    max_b = int(np.argmax(vol_hist))
-    return float((edges[max_b] + edges[max_b + 1]) / 2.0)
+    best_bin = int(np.argmax(vol_bins))
+    return float((edges[best_bin] + edges[best_bin + 1]) / 2.0)
+
 
 def find_deep_fvgs_and_ob(
     df: pd.DataFrame,
-    start_idx: int,
-    end_idx: int,
+    imp_start_idx: int,
+    imp_end_idx: int,
     direction: str,
     fib_618: float,
     fib_786: float,
-) -> tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    fvgs: List[Dict[str, Any]] = []
-    lo_bound = min(fib_618, fib_786)
-    hi_bound = max(fib_618, fib_786)
+) -> tuple[List[Dict[str, float]], Optional[Dict[str, float]]]:
+    """Finds Fair Value Gaps and Order Blocks resting inside or near the Golden Pocket."""
+    zone_low = min(fib_618, fib_786)
+    zone_high = max(fib_618, fib_786)
+    pad = (zone_high - zone_low) * 0.35
 
-    for i in range(max(1, start_idx), min(len(df) - 2, end_idx + 1)):
-        c_prev = df.iloc[i - 1]
-        c_next = df.iloc[i + 1]
+    fvgs: List[Dict[str, float]] = []
+    start_scan = max(2, imp_start_idx)
+    end_scan = min(len(df) - 1, imp_end_idx + 1)
 
-        if direction == "LONG":
-            if float(c_next["low"]) > float(c_prev["high"]):
-                gap_low = float(c_prev["high"])
-                gap_high = float(c_next["low"])
-                overlaps_gp = (gap_low <= hi_bound * 1.005) and (gap_high >= lo_bound * 0.995)
-                is_deep = gap_high <= max(fib_618 * 1.008, lo_bound)
-                if overlaps_gp or is_deep:
-                    fvgs.append({
-                        "idx": i,
-                        "low": gap_low,
-                        "high": gap_high,
-                        "mid": (gap_low + gap_high) / 2.0,
-                        "overlaps_gp": overlaps_gp,
-                    })
-        else:
-            if float(c_next["high"]) < float(c_prev["low"]):
-                gap_low = float(c_next["high"])
-                gap_high = float(c_prev["low"])
-                overlaps_gp = (gap_high >= lo_bound * 0.995) and (gap_low <= hi_bound * 1.005)
-                is_deep = gap_low >= min(fib_618 * 0.992, hi_bound)
-                if overlaps_gp or is_deep:
-                    fvgs.append({
-                        "idx": i,
-                        "low": gap_low,
-                        "high": gap_high,
-                        "mid": (gap_low + gap_high) / 2.0,
-                        "overlaps_gp": overlaps_gp,
-                    })
+    for i in range(start_scan, end_scan):
+        c0 = df.iloc[i - 2]
+        c2 = df.iloc[i]
+        if direction == "LONG" and float(c2["low"]) > float(c0["high"]):
+            gap_lo = float(c0["high"])
+            gap_hi = float(c2["low"])
+            if gap_hi >= (zone_low - pad) and gap_lo <= (zone_high + pad):
+                fvgs.append({"low": gap_lo, "high": gap_hi, "mid": (gap_lo + gap_hi) / 2.0})
+        elif direction == "SHORT" and float(c2["high"]) < float(c0["low"]):
+            gap_lo = float(c2["high"])
+            gap_hi = float(c0["low"])
+            if gap_hi >= (zone_low - pad) and gap_lo <= (zone_high + pad):
+                fvgs.append({"low": gap_lo, "high": gap_hi, "mid": (gap_lo + gap_hi) / 2.0})
 
-    ob_zone: Optional[Dict[str, Any]] = None
-    search_end = fvgs[-1]["idx"] if fvgs else min(len(df) - 2, start_idx + 4)
-    for j in range(search_end, max(0, start_idx - 2) - 1, -1):
-        row = df.iloc[j]
+    ob_zone: Optional[Dict[str, float]] = None
+    search_lo = max(0, imp_start_idx - 3)
+    search_hi = min(len(df), imp_start_idx + 4)
+    for i in range(search_hi - 1, search_lo - 1, -1):
+        row = df.iloc[i]
         if direction == "LONG" and float(row["close"]) < float(row["open"]):
-            ob_zone = {"idx": j, "low": float(row["low"]), "high": float(row["high"])}
+            ob_zone = {"low": float(row["low"]), "high": float(row["high"])}
             break
         if direction == "SHORT" and float(row["close"]) > float(row["open"]):
-            ob_zone = {"idx": j, "low": float(row["low"]), "high": float(row["high"])}
+            ob_zone = {"low": float(row["low"]), "high": float(row["high"])}
             break
 
     return fvgs, ob_zone
+
+
 def detect_inducement_sweep(
     df: pd.DataFrame,
     imp_start_idx: int,
@@ -319,36 +340,29 @@ def detect_inducement_sweep(
     zone_low: float,
     zone_high: float,
 ) -> Dict[str, Any]:
-    """
-    Checks whether price recently swept an internal inducement high/low just before
-    or inside the Golden Pocket + FVG/OB entry zone.
-    """
+    """Detects internal inducement liquidity sweep just before or inside the entry zone."""
     sub = df.iloc[imp_start_idx : len(df) - 1]
     if len(sub) < 5:
         return {"swept": False, "sweep_price": None, "sweep_idx": None}
 
+    mid_sub = sub.iloc[1:-1]
+    if mid_sub.empty:
+        return {"swept": False, "sweep_price": None, "sweep_idx": None}
+
     if direction == "LONG":
-        mid_sub = sub.iloc[1:-1]
-        if mid_sub.empty:
-            return {"swept": False, "sweep_price": None, "sweep_idx": None}
         idm_level = float(mid_sub["low"].min())
         recent_tail = df.iloc[-4:]
         tail_min = float(recent_tail["low"].min())
         tail_close = float(df.iloc[-1]["close"])
         if tail_min < idm_level and tail_close > idm_level and tail_min <= zone_high * 1.005:
-            sweep_idx = int(recent_tail["low"].idxmin())
-            return {"swept": True, "sweep_price": tail_min, "sweep_idx": sweep_idx}
+            return {"swept": True, "sweep_price": tail_min, "sweep_idx": int(recent_tail["low"].idxmin())}
     else:
-        mid_sub = sub.iloc[1:-1]
-        if mid_sub.empty:
-            return {"swept": False, "sweep_price": None, "sweep_idx": None}
         idm_level = float(mid_sub["high"].max())
         recent_tail = df.iloc[-4:]
         tail_max = float(recent_tail["high"].max())
         tail_close = float(df.iloc[-1]["close"])
         if tail_max > idm_level and tail_close < idm_level and tail_max >= zone_low * 0.995:
-            sweep_idx = int(recent_tail["high"].idxmax())
-            return {"swept": True, "sweep_price": tail_max, "sweep_idx": sweep_idx}
+            return {"swept": True, "sweep_price": tail_max, "sweep_idx": int(recent_tail["high"].idxmax())}
 
     return {"swept": False, "sweep_price": None, "sweep_idx": None}
 
@@ -363,10 +377,7 @@ def pick_external_tp(
     ctx_4h: Dict[str, Any],
     min_rr: float = 2.0,
 ) -> tuple[float, str]:
-    """
-    Selects the cleanest external liquidity target (4H swing, 1H/15m old high/low,
-    or Fib -0.272 / -0.618 External Expansion) that satisfies min_rr.
-    """
+    """Selects the cleanest external liquidity target satisfying min_rr."""
     risk = abs(entry - sl)
     if risk <= 0:
         return entry, "External Liquidity"
@@ -396,7 +407,6 @@ def pick_external_tp(
             valid.sort(key=lambda x: x[0])
             return valid[0]
         return max(entry + risk * min_rr, fib_n618), "Fib -0.618 External Expansion"
-
     else:
         fib_0 = imp_low
         fib_n272 = imp_low - 0.272 * imp_range
@@ -420,7 +430,6 @@ def pick_external_tp(
             return valid[0]
         return min(entry - risk * min_rr, fib_n618), "Fib -0.618 External Expansion"
 
-
 def build_projected_path(
     df: pd.DataFrame,
     direction: str,
@@ -429,10 +438,7 @@ def build_projected_path(
     tp_price: float,
     bos_level: float,
 ) -> Dict[str, Any]:
-    """
-    Constructs a realistic 5-step projected SMC price trajectory (pullback into
-    entry zone -> bounce -> BOS retest -> expansion to TP) for chart overlay.
-    """
+    """Constructs a 5-step projected SMC price trajectory for chart overlay."""
     last_time = df["open_time"].iloc[-1]
     if len(df) >= 2:
         step_delta = df["open_time"].iloc[-1] - df["open_time"].iloc[-2]
@@ -457,6 +463,8 @@ def build_projected_path(
         "times": [t0, t1, t2, t3, t4],
         "prices": [live_price, entry_price, mid_swing, retest_px, tp_price],
     }
+
+
 def analyze_smc_coin(
     session: requests.Session,
     symbol: str,
@@ -469,19 +477,21 @@ def analyze_smc_coin(
     leverage: int = 10,
     risk_pct_balance: float = 2.0,
     account_balance: float = 500.0,
+    direction_filter: str = "ALL",
     df_override: Optional[pd.DataFrame] = None,
     ctx_4h_override: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
-    df = df_override if (df_override is not None and not df_override.empty) else fetch_klines(session, symbol, interval=timeframe, limit=210)
+    df = (
+        df_override
+        if (df_override is not None and not df_override.empty)
+        else fetch_klines(session, symbol, interval=timeframe, limit=210)
+    )
     if df.empty or len(df) < 60:
         return None
 
     live_price = float(df["close"].iloc[-1])
     if live_price <= 0:
         return None
-
-    ctx_4h = ctx_4h_override if ctx_4h_override is not None else get_4h_context(session, symbol)
-    bias_4h = ctx_4h["bias"]
 
     pivots = find_fractal_pivots(df, left=pivot_left_right, right=pivot_left_right)
     if len(pivots) < 4:
@@ -528,6 +538,14 @@ def analyze_smc_coin(
     else:
         return None
 
+    if direction_filter == "LONG" and direction != "LONG":
+        return None
+    if direction_filter == "SHORT" and direction != "SHORT":
+        return None
+
+    ctx_4h = ctx_4h_override if ctx_4h_override is not None else get_4h_context(session, symbol)
+    bias_4h = ctx_4h["bias"]
+
     if require_4h_align:
         if direction == "LONG" and bias_4h == "BEARISH":
             return None
@@ -566,10 +584,9 @@ def analyze_smc_coin(
         entry_price = (entry_price * 0.65) + (ob_mid * 0.35)
         confluences.append("OB")
 
-    if vol_poc is not None:
-        if zone_low * 0.992 <= vol_poc <= zone_high * 1.008:
-            entry_price = (entry_price * 0.75) + (vol_poc * 0.25)
-            confluences.append("Vol PoC")
+    if vol_poc is not None and (zone_low * 0.992 <= vol_poc <= zone_high * 1.008):
+        entry_price = (entry_price * 0.75) + (vol_poc * 0.25)
+        confluences.append("Vol PoC")
 
     if idm["swept"]:
         confluences.insert(0, "IDM Sweep")
@@ -666,7 +683,7 @@ def analyze_smc_coin(
         elif in_zone:
             entry_status = "IN ZONE — WATCH CANDLE"
             when_to_enter = (
-                f"AT ZONE ({abs_dist_pct}% away): Wait for a bullish 15m/1H rejection candle above {fmt_price(zone_low)} "
+                f"AT ZONE ({abs_dist_pct}% away): Wait for a bullish rejection candle above {fmt_price(zone_low)} "
                 f"before entering LONG at {fmt_price(entry_price)}."
             )
         else:
@@ -685,7 +702,7 @@ def analyze_smc_coin(
         elif in_zone:
             entry_status = "IN ZONE — WATCH CANDLE"
             when_to_enter = (
-                f"AT ZONE ({abs_dist_pct}% away): Wait for a bearish 15m/1H rejection candle below {fmt_price(zone_high)} "
+                f"AT ZONE ({abs_dist_pct}% away): Wait for a bearish rejection candle below {fmt_price(zone_high)} "
                 f"before entering SHORT at {fmt_price(entry_price)}."
             )
         else:
@@ -760,6 +777,8 @@ def analyze_smc_coin(
         "df": df.tail(110).copy(),
         "projected": projected,
     }
+
+
 def run_smc_scanner(
     coins: List[str],
     timeframe: str = "1h",
@@ -771,11 +790,13 @@ def run_smc_scanner(
     leverage: int = 10,
     risk_pct_balance: float = 2.0,
     account_balance: float = 500.0,
+    direction_filter: str = "ALL",
 ) -> List[Dict[str, Any]]:
     session = make_session()
     results: List[Dict[str, Any]] = []
+    workers = 14 if len(coins) > 60 else 8
 
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=workers) as pool:
         futures = {
             pool.submit(
                 analyze_smc_coin,
@@ -790,6 +811,7 @@ def run_smc_scanner(
                 leverage=leverage,
                 risk_pct_balance=risk_pct_balance,
                 account_balance=account_balance,
+                direction_filter=direction_filter,
             ): sym
             for sym in coins
         }
