@@ -8,12 +8,13 @@ from zoneinfo import ZoneInfo
 
 from engine import (
     DEFAULT_COINS,
+    fetch_all_market_coins,
     fmt_price,
     run_smc_scanner,
 )
 
 # ==============================================================================
-# PAGE CONFIG & SESSION STATE
+# PAGE CONFIG & COMPACT METRIC STYLING (SHOWS ALL DIGITS WITHOUT TRUNCATION)
 # ==============================================================================
 st.set_page_config(
     page_title="SMC Institutional Liquidity Scanner",
@@ -22,12 +23,31 @@ st.set_page_config(
     initial_sidebar_state="expanded",
 )
 
-PKT_TZ = ZoneInfo("Asia/Karachi")
+st.markdown(
+    """
+    <style>
+    div[data-testid="stMetricValue"] {
+        font-size: 1.08rem !important;
+        line-height: 1.28 !important;
+        overflow-wrap: anywhere !important;
+        white-space: normal !important;
+    }
+    div[data-testid="stMetricLabel"] {
+        font-size: 0.76rem !important;
+    }
+    div[data-testid="stMetricDelta"] {
+        font-size: 0.74rem !important;
+        white-space: normal !important;
+    }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
+PKT_TZ = ZoneInfo("Asia/Karachi")
 
 def get_pkt_now() -> datetime:
     return datetime.now(PKT_TZ)
-
 
 if "smc_results" not in st.session_state:
     st.session_state.smc_results = []
@@ -41,7 +61,8 @@ if "custom_coins" not in st.session_state:
     st.session_state.custom_coins = []
 if "force_rescan" not in st.session_state:
     st.session_state.force_rescan = False
-
+if "market_coins_cache" not in st.session_state:
+    st.session_state.market_coins_cache = []
 
 # ==============================================================================
 # TELEGRAM & SOUND ALERT HELPERS
@@ -55,7 +76,6 @@ def get_telegram_credentials():
     except Exception:
         pass
     return str(token).strip(), str(chat_id).strip()
-
 
 def send_telegram_message(text: str) -> tuple[bool, str]:
     token, chat_id = get_telegram_credentials()
@@ -75,7 +95,6 @@ def send_telegram_message(text: str) -> tuple[bool, str]:
         return False, f"Telegram API {r.status_code}: {r.text[:120]}"
     except Exception as e:
         return False, f"Request error: {e}"
-
 
 def play_chime():
     components.html(
@@ -102,18 +121,69 @@ def play_chime():
         height=0,
     )
 
-
 # ==============================================================================
-# SIDEBAR CONTROLS
+# SIDEBAR CONTROLS (SCALP / LONG-TERM MODE + FULL MARKET SCOPE)
 # ==============================================================================
 with st.sidebar:
     st.header("🏦 SMC Scanner Settings")
 
-    timeframe = st.selectbox("Execution Timeframe", options=["1h", "15m", "4h"], index=0)
-    pivot_lr = st.slider("Fractal Pivot Sensitivity", min_value=2, max_value=5, value=2)
+    trade_style = st.radio(
+        "Trading Style Mode",
+        options=[
+            "⚡ Scalp Trading (15m)",
+            "📊 Intraday SMC (1h)",
+            "🌊 Swing / Long-Term (4h)",
+        ],
+        index=1,
+    )
+
+    if "Scalp" in trade_style:
+        default_tf_idx, default_pivot, default_dist, default_rr = 1, 2, 1.5, 2.0
+    elif "Swing" in trade_style:
+        default_tf_idx, default_pivot, default_dist, default_rr = 2, 3, 3.0, 2.5
+    else:
+        default_tf_idx, default_pivot, default_dist, default_rr = 0, 2, 2.0, 2.0
+
+    timeframe = st.selectbox("Execution Timeframe", options=["1h", "15m", "4h"], index=default_tf_idx)
+    dir_choice = st.selectbox("Trade Direction Filter", options=["ALL (Long & Short)", "LONG Only", "SHORT Only"], index=0)
+    direction_filter = "LONG" if "LONG Only" in dir_choice else ("SHORT" if "SHORT Only" in dir_choice else "ALL")
+
+    pivot_lr = st.slider("Fractal Pivot Sensitivity", min_value=2, max_value=5, value=default_pivot)
     require_4h = st.toggle("Require 4H HTF Bias Alignment", value=True)
-    min_rr = st.slider("Minimum R:R Ratio", min_value=1.5, max_value=4.0, value=2.0, step=0.25)
-    max_dist_pct = st.slider("Max Distance from Entry Zone (%)", min_value=0.5, max_value=5.0, value=2.0, step=0.25)
+    min_rr = st.slider("Minimum R:R Ratio", min_value=1.5, max_value=4.0, value=default_rr, step=0.25)
+    max_dist_pct = st.slider("Max Distance from Entry Zone (%)", min_value=0.5, max_value=5.0, value=default_dist, step=0.25)
+
+    st.divider()
+    st.subheader("🌐 Market Coverage")
+    market_scope = st.selectbox(
+        "Coins to Scan",
+        options=[
+            "Starter Watchlist (30 Coins — Fast)",
+            "Top 100 Market Coins (24h Vol)",
+            "Top 200 Market Coins (24h Vol)",
+            "ALL Active Market Coins (~350+ Pairs)",
+        ],
+        index=1,
+    )
+
+    if "Starter" in market_scope:
+        all_coins = DEFAULT_COINS + st.session_state.custom_coins
+        selected_coins = st.multiselect("Active Watchlist", options=all_coins, default=all_coins)
+    else:
+        if not st.session_state.market_coins_cache:
+            with st.spinner("Loading live market pairs..."):
+                st.session_state.market_coins_cache = fetch_all_market_coins(limit=0)
+        full_list = st.session_state.market_coins_cache
+        if "Top 100" in market_scope:
+            selected_coins = full_list[:100]
+        elif "Top 200" in market_scope:
+            selected_coins = full_list[:200]
+        else:
+            selected_coins = full_list
+        st.caption(f"Scanning **{len(selected_coins)}** live USDT pairs across the market.")
+        if st.button("🔄 Refresh Market Pair List", width="stretch"):
+            st.session_state.market_coins_cache = fetch_all_market_coins(limit=0)
+            st.rerun()
 
     st.divider()
     st.subheader("💰 Position & Risk Sizing")
@@ -124,40 +194,25 @@ with st.sidebar:
 
     st.divider()
     st.subheader("⏱️ Auto-Scan & Alerts")
-    auto_refresh = st.toggle("Live Auto-Scan (Every 60s)", value=True)
+    auto_refresh = st.toggle("Live Auto-Scan", value=True)
     enable_tg = st.toggle("Send Telegram Alerts", value=True)
     alert_only_enter_now = st.toggle("Telegram Only on 'ENTER NOW'", value=False)
     enable_sound = st.toggle("Play Sound on New Setup", value=True)
 
-    st.divider()
-    st.subheader("🪙 Watchlist Pairs")
-    new_coin = st.text_input("Add Pair (e.g. NEARUSDT)", "").strip().upper()
-    if st.button("➕ Add Coin", width="stretch") and new_coin:
-        if not new_coin.endswith("USDT"):
-            new_coin += "USDT"
-        if new_coin not in DEFAULT_COINS and new_coin not in st.session_state.custom_coins:
-            st.session_state.custom_coins.append(new_coin)
-            st.session_state.force_rescan = True
-
-    all_coins = DEFAULT_COINS + st.session_state.custom_coins
-    selected_coins = st.multiselect("Active Pairs", options=all_coins, default=all_coins)
-
     if st.button("📨 Send Test Telegram Alert", width="stretch"):
         ok, msg = send_telegram_message(
             f"✅ <b>SMC Liquidity Scanner Connected!</b>\n"
-            f"Timeframe: {timeframe.upper()} | Min R:R: {min_rr}x\n"
+            f"Mode: {trade_style} | Scope: {len(selected_coins)} pairs\n"
             f"Time: {get_pkt_now().strftime('%I:%M:%S %p PKT')}"
         )
         if ok:
             st.success("Test alert sent!")
         else:
             st.error(msg)
-
 # ==============================================================================
 # SMC SCANNER EXECUTION & TELEGRAM DISPATCH
 # ==============================================================================
-SCAN_INTERVAL_SEC = 60
-
+SCAN_INTERVAL_SEC = 120 if len(selected_coins) > 120 else 60
 
 def trigger_smc_scan(status_box=None):
     if not selected_coins:
@@ -166,8 +221,8 @@ def trigger_smc_scan(status_box=None):
 
     if status_box is not None:
         status_box.warning(
-            f"🔄 **SCANNING {len(selected_coins)} PAIRS ({timeframe.upper()})...** "
-            "Detecting BOS, Golden Pocket, FVG, OB, Vol PoC & Liquidity Sweeps..."
+            f"🔄 **SCANNING {len(selected_coins)} MARKET COINS ({timeframe.upper()})...** "
+            "Analyzing BOS, Golden Pocket, FVG, OB, Vol PoC & Liquidity Sweeps..."
         )
 
     results = run_smc_scanner(
@@ -181,6 +236,7 @@ def trigger_smc_scan(status_box=None):
         leverage=leverage,
         risk_pct_balance=risk_pct,
         account_balance=account_balance,
+        direction_filter=direction_filter,
     )
 
     now_pkt = get_pkt_now()
@@ -228,15 +284,14 @@ def trigger_smc_scan(status_box=None):
         if new_alert and enable_sound:
             play_chime()
 
-
 # ==============================================================================
 # HEADER & AUTO-SCAN TIMER
 # ==============================================================================
 pkt_now = get_pkt_now()
 st.title("🏦 SMC Institutional Liquidity & Golden Pocket Scanner")
 st.caption(
-    f"Timeframe: **{timeframe.upper()}** | 4H Filter: **{'ON' if require_4h else 'OFF'}** | "
-    f"Min R:R: **{min_rr}x** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
+    f"Mode: **{trade_style}** | Scope: **{len(selected_coins)} Coins** | "
+    f"Filter: **{dir_choice}** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
 )
 
 col_btn, col_summary, col_status = st.columns([1.2, 2.3, 2.5])
@@ -254,7 +309,6 @@ enter_now_cnt = sum(1 for x in res_list if "ENTER NOW" in x.get("entry_status", 
 with col_summary:
     st.info(f"**Active Setups:** {len(res_list)} Found ({enter_now_cnt} Ready Now)")
 
-
 @st.fragment(run_every=1 if auto_refresh else None)
 def render_smc_timer():
     if not auto_refresh:
@@ -271,7 +325,6 @@ def render_smc_timer():
         f"📡 **LIVE SMC MONITOR** — Next scan in `{remaining}s` | "
         f"Last Scan: `{st.session_state.last_scan_time}`"
     )
-
 
 render_smc_timer()
 st.divider()
@@ -298,9 +351,7 @@ def build_smc_chart(item: dict) -> go.Figure:
         )
     )
 
-    x_start = df["open_time"].iloc[0]
     proj = item["projected"]
-    x_end = proj["times"][-1]
 
     # 2. Golden Pocket Zone (0.618 - 0.786)
     fig.add_hrect(
@@ -418,14 +469,14 @@ def build_smc_chart(item: dict) -> go.Figure:
     )
     return fig
 
-
 # ==============================================================================
 # DISPLAY SMC SETUP CARDS & SUMMARY TABLE
 # ==============================================================================
 if not res_list:
     st.warning(
         "No high-probability SMC Golden Pocket + Liquidity setups passed your filters right now. "
-        "Try widening **Max Distance from Entry Zone (%)** or toggling **4H HTF Bias Alignment** off in the sidebar."
+        "Try widening **Max Distance from Entry Zone (%)**, changing **Trade Direction Filter** to **ALL**, "
+        "or toggling **4H HTF Bias Alignment** off in the sidebar."
     )
 else:
     st.subheader("🎯 High-Probability Institutional SMC Setups")
@@ -456,11 +507,11 @@ else:
                 st.warning(f"**Action Plan:** {item['when_to_enter']}")
 
             m1, m2, m3, m4, m5, m6 = st.columns(6)
-            m1.metric("Live Price", fmt_price(item["live_price"]), f"{item['dist_pct']}% from entry")
+            m1.metric("Live Price", fmt_price(item["live_price"]), f"{item['dist_pct']}% away")
             m2.metric("SMC Entry", fmt_price(item["entry"]))
             m3.metric("Stop Loss", fmt_price(item["sl"]), f"-${item['est_loss']}", delta_color="inverse")
             m4.metric("Take Profit", fmt_price(item["tp"]), f"+{item['tp_move_pct']}% (+${item['est_profit']})")
-            m5.metric("R:R & Est. Time", f"{item['rr']}x", item["est_time"])
+            m5.metric("R:R & Duration", f"{item['rr']}x", item["est_time"])
             m6.metric("Rec. Margin", f"${item['rec_margin']}", f"{item['leverage']}x Lev")
 
             with st.expander(f"📊 Open Interactive SMC Chart — {item['symbol']} ({item['timeframe']})", expanded=is_ready):
