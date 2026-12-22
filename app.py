@@ -74,7 +74,6 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-
 def _tf_delta(tf: str) -> timedelta:
     return {
         "15m": timedelta(minutes=15),
@@ -82,7 +81,6 @@ def _tf_delta(tf: str) -> timedelta:
         "4h": timedelta(hours=4),
         "1d": timedelta(days=1),
     }.get(tf, timedelta(hours=1))
-
 
 def _get_telegram_secrets() -> tuple[str, str]:
     token = ""
@@ -93,7 +91,6 @@ def _get_telegram_secrets() -> tuple[str, str]:
     except Exception:
         pass
     return token, chat_id
-
 
 def build_smc_chart(item: dict) -> go.Figure:
     timeframe = str(item.get("timeframe", "1h"))
@@ -325,16 +322,14 @@ def _render_metric_box(col, label: str, value: str, sub: str = "", sub_color: st
         unsafe_allow_html=True,
     )
 
-
 @st.cache_data(ttl=900, show_spinner=False)
 def _load_market_coins(limit: int) -> list[str]:
     return fetch_top_liquid_usdt_pairs(limit=limit)
 
-
 def main() -> None:
     now_pkt = datetime.now(PKT_TZ).strftime("%I:%M:%S %p PKT")
     st.title("📐 Institutional SMC Multi-TF Bot — BOS + Inducement + PoC & AMD/IFVG")
-    st.caption(f"Scanning Top Liquid USDT Perpetuals Across 15m, 1H & 4H • Updated {now_pkt}")
+    st.caption(f"Scanning Top Liquid USDT Perpetuals • Updated {now_pkt}")
 
     secret_token, secret_chat_id = _get_telegram_secrets()
 
@@ -361,17 +356,16 @@ def main() -> None:
                 "Custom Symbol List",
             ],
             index=0,
-            help="Scanning 120 liquid pairs finds coins already sitting inside entry zones right now.",
+            help="Scanning 120 liquid pairs finds clean setups without needing noisy 15m charts.",
         )
 
-        selected_tfs = st.multiselect(
-            "Timeframes to Scan Simultaneously",
-            options=["15m", "1h", "4h"],
-            default=["15m", "1h", "4h"],
-            help="Scans all selected timeframes in parallel so you never miss an active entry zone.",
+        include_15m = st.toggle(
+            "⚡ Include 15m Fast Scalp Timeframe",
+            value=False,
+            help="OFF by default (scans cleaner 1H + 4H setups with fewer wick stop-outs). Turn ON for fast 15m setups.",
         )
-        if not selected_tfs:
-            selected_tfs = ["15m", "1h", "4h"]
+        selected_tfs = ["15m", "1h", "4h"] if include_15m else ["1h", "4h"]
+        st.caption(f"Active Timeframes: **{', '.join(t.upper() for t in selected_tfs)}**")
 
         pivot_mode = st.selectbox(
             "Pivot Sensitivity (Swing Detection)",
@@ -620,7 +614,7 @@ def main() -> None:
             _render_metric_box(c1, "Live Price", fmt_price(item["live_price"]), f"{item.get('dist_pct', 0):.2f}% from entry")
             _render_metric_box(c2, "Entry Price", fmt_price(item["entry"]), model_badge, "#0369a1")
             _render_metric_box(c3, "Stop Loss (SL)", fmt_price(item["sl"]), "Tight Structural SL", "#dc2626")
-            _render_metric_box(c4, f"TP ({tp_label})", fmt_price(item["tp"]), f"R:R 1:{item['rr']}", "#059669")
+            _render_metric_box(c4, "Take Profit (TP)", fmt_price(item["tp"]), f"R:R 1:{item['rr']} • {tp_label}", "#059669")
             _render_metric_box(c5, "Isolated Margin", f"${item['margin_usd']:.2f}", f"{item['leverage']}x Leverage")
             _render_metric_box(c6, "Est. Profit / Risk", f"+${item['reward_usd']:.2f}", f"-${item['risk_usd']:.2f} max risk", "#059669")
 
@@ -701,7 +695,6 @@ def main() -> None:
             time.sleep(int(scan_interval))
             st.session_state["auto_rescan_now"] = True
             st.rerun()
-
 
 if __name__ == "__main__":
     main()
