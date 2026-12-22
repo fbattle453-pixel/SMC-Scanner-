@@ -28,6 +28,13 @@ DEFAULT_SMC_COINS = [
     "UNIUSDT", "FILUSDT", "TIAUSDT", "SEIUSDT", "JUPUSDT", "AAVEUSDT",
 ]
 
+NON_CRYPTO_BASES = {
+    "AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "GOOG", "META", "NFLX",
+    "CRWV", "COIN", "MSTR", "PLTR", "AMD", "INTC", "HOOD", "GME", "AMC",
+    "SPY", "QQQ", "IWM", "DIA", "NDX", "SPX", "XAU", "XAG", "PAXG", "XAUT",
+    "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "USOIL", "UKOIL", "WTI", "BRENT",
+}
+
 def fmt_price(val: float) -> str:
     """Formats crypto prices cleanly with full precision and no truncation."""
     if val is None or val == 0:
@@ -51,13 +58,13 @@ def make_session() -> requests.Session:
     )
     adapter = HTTPAdapter(max_retries=retry, pool_connections=24, pool_maxsize=24)
     session.mount("https://", adapter)
-    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Institutional-Bot/7.0"})
+    session.headers.update({"User-Agent": "Mozilla/5.0 SMC-Institutional-Bot/8.0"})
     return session
 
 def fetch_top_liquid_usdt_pairs(limit: int = 120) -> List[str]:
     """
-    Fetches the top N highest-volume USDT perpetual swap pairs from OKX (or Gate.io fallback)
-    so the scanner continuously finds coins already sitting at institutional entry zones.
+    Fetches the top N highest-volume 24/7 native crypto USDT perpetual pairs from OKX
+    (or Gate.io fallback), excluding tokenized stock/forex/commodity perpetuals.
     """
     session = make_session()
     try:
@@ -69,7 +76,7 @@ def fetch_top_liquid_usdt_pairs(limit: int = 120) -> List[str]:
                 inst_id = str(item.get("instId", ""))
                 if inst_id.endswith("-USDT-SWAP"):
                     base = inst_id.replace("-USDT-SWAP", "")
-                    if not base.isalnum():
+                    if not base.isalnum() or base in NON_CRYPTO_BASES:
                         continue
                     try:
                         vol_usdt = float(item.get("volCcy24h", 0)) * float(item.get("last", 0))
@@ -91,12 +98,14 @@ def fetch_top_liquid_usdt_pairs(limit: int = 120) -> List[str]:
                 for item in rows:
                     c = str(item.get("contract", ""))
                     if c.endswith("_USDT"):
-                        sym = c.replace("_USDT", "USDT")
+                        base = c.replace("_USDT", "")
+                        if not base.isalnum() or base in NON_CRYPTO_BASES:
+                            continue
                         try:
                             vol = float(item.get("volume_24h_quote", 0))
                         except Exception:
                             vol = 0.0
-                        gate_rows.append((sym, vol))
+                        gate_rows.append((f"{base}USDT", vol))
                 gate_rows.sort(key=lambda x: x[1], reverse=True)
                 if len(gate_rows) >= 40:
                     return [sym for sym, _ in gate_rows[:limit]]
@@ -108,7 +117,6 @@ def fetch_top_liquid_usdt_pairs(limit: int = 120) -> List[str]:
 def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", limit: int = 210) -> pd.DataFrame:
     base_coin = symbol[:-4] if symbol.endswith("USDT") else symbol
 
-    # 1. OKX Perpetual Swap Public API
     okx_map = {"15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D"}
     okx_inst = f"{base_coin}-USDT-SWAP"
     try:
@@ -132,7 +140,6 @@ def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", l
     except Exception:
         pass
 
-    # 2. Gate.io Futures Public API Fallback
     gate_contract = f"{base_coin}_USDT"
     try:
         r = session.get(
@@ -154,7 +161,6 @@ def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", l
     except Exception:
         pass
 
-    # 3. MEXC Public API Fallback
     mexc_map = {"15m": "15m", "1h": "60m", "4h": "4h", "1d": "1d"}
     try:
         r = session.get(
@@ -228,10 +234,6 @@ def get_4h_context(session: requests.Session, symbol: str, df_4h_override: Optio
     return {"bias": bias, "ext_highs": ext_highs, "ext_lows": ext_lows}
 
 def compute_volume_poc(df: pd.DataFrame, start_idx: int, end_idx: int, bins: int = 28) -> Optional[float]:
-    """
-    Computes Fixed-Range Volume Profile Point of Control (PoC) — the exact price
-    with highest traded volume across an impulse or accumulation range (Videos 6, 9, 10).
-    """
     sub = df.iloc[max(0, start_idx) : min(len(df), end_idx + 1)]
     if len(sub) < 4:
         return None
@@ -252,7 +254,6 @@ def compute_volume_poc(df: pd.DataFrame, start_idx: int, end_idx: int, bins: int
     max_b = int(np.argmax(vol_hist))
     return float((edges[max_b] + edges[max_b + 1]) / 2.0)
 
-
 def find_deep_fvgs_and_ob(
     df: pd.DataFrame,
     start_idx: int,
@@ -261,10 +262,6 @@ def find_deep_fvgs_and_ob(
     fib_618: float,
     fib_786: float,
 ) -> tuple[List[Dict[str, Any]], Optional[Dict[str, Any]]]:
-    """
-    Finds Fair Value Gaps (FVG) + Order Block (last opposite-colored candle before displacement)
-    overlapping the 0.618-0.786 Golden Pocket (Video 1 & Video 11).
-    """
     fvgs: List[Dict[str, Any]] = []
     lo_bound = min(fib_618, fib_786)
     hi_bound = max(fib_618, fib_786)
@@ -314,782 +311,500 @@ def find_deep_fvgs_and_ob(
             break
 
     return fvgs, ob_zone
-def _select_external_liquidity_tp(
+def detect_inducement_sweep(
+    df: pd.DataFrame,
+    imp_start_idx: int,
     direction: str,
-    entry_price: float,
-    sl_price: float,
-    imp_extreme: float,
-    ltf_pivots: List[Dict[str, Any]],
-    htf_ext_levels: List[float],
+    zone_low: float,
+    zone_high: float,
+) -> Dict[str, Any]:
+    """
+    Checks whether price recently swept an internal inducement high/low just before
+    or inside the Golden Pocket + FVG/OB entry zone.
+    """
+    sub = df.iloc[imp_start_idx : len(df) - 1]
+    if len(sub) < 5:
+        return {"swept": False, "sweep_price": None, "sweep_idx": None}
+
+    if direction == "LONG":
+        mid_sub = sub.iloc[1:-1]
+        if mid_sub.empty:
+            return {"swept": False, "sweep_price": None, "sweep_idx": None}
+        idm_level = float(mid_sub["low"].min())
+        recent_tail = df.iloc[-4:]
+        tail_min = float(recent_tail["low"].min())
+        tail_close = float(df.iloc[-1]["close"])
+        if tail_min < idm_level and tail_close > idm_level and tail_min <= zone_high * 1.005:
+            sweep_idx = int(recent_tail["low"].idxmin())
+            return {"swept": True, "sweep_price": tail_min, "sweep_idx": sweep_idx}
+    else:
+        mid_sub = sub.iloc[1:-1]
+        if mid_sub.empty:
+            return {"swept": False, "sweep_price": None, "sweep_idx": None}
+        idm_level = float(mid_sub["high"].max())
+        recent_tail = df.iloc[-4:]
+        tail_max = float(recent_tail["high"].max())
+        tail_close = float(df.iloc[-1]["close"])
+        if tail_max > idm_level and tail_close < idm_level and tail_max >= zone_low * 0.995:
+            sweep_idx = int(recent_tail["high"].idxmax())
+            return {"swept": True, "sweep_price": tail_max, "sweep_idx": sweep_idx}
+
+    return {"swept": False, "sweep_price": None, "sweep_idx": None}
+
+
+def pick_external_tp(
+    direction: str,
+    entry: float,
+    sl: float,
+    imp_low: float,
+    imp_high: float,
+    pivots: List[Dict[str, Any]],
+    ctx_4h: Dict[str, Any],
     min_rr: float = 2.0,
 ) -> tuple[float, str]:
     """
-    Targets the next unmitigated External Liquidity Swing (major prior swing high/low on LTF or 4H)
-    beyond the local BOS impulse—producing high-R:R swing targets without arbitrary TP guesses.
+    Selects the cleanest external liquidity target (4H swing, 1H/15m old high/low,
+    or Fib -0.272 / -0.618 External Expansion) that satisfies min_rr.
     """
-    risk_dist = abs(entry_price - sl_price)
-    min_tp_dist = max(risk_dist * min_rr, abs(imp_extreme - entry_price) * 1.12)
-    max_tp_dist = risk_dist * 9.0
+    risk = abs(entry - sl)
+    if risk <= 0:
+        return entry, "External Liquidity"
 
+    imp_range = abs(imp_high - imp_low)
     candidates: List[tuple[float, str]] = []
 
     if direction == "LONG":
-        for p in ltf_pivots:
-            if p["type"] == "HIGH" and p["price"] > imp_extreme * 1.003:
-                candidates.append((float(p["price"]), "LTF External Swing High"))
-        for lvl in htf_ext_levels:
-            if lvl > imp_extreme * 1.003:
-                candidates.append((float(lvl), "4H External Liquidity High"))
+        fib_0 = imp_high
+        fib_n272 = imp_high + 0.272 * imp_range
+        fib_n618 = imp_high + 0.618 * imp_range
 
-        candidates.sort(key=lambda x: x[0])
-        for price_lvl, label in candidates:
-            dist = price_lvl - entry_price
-            if min_tp_dist <= dist <= max_tp_dist:
-                return price_lvl, label
+        for h4 in ctx_4h.get("ext_highs", []):
+            if h4 > entry + risk * min_rr:
+                candidates.append((h4, "4H External Liquidity High"))
+        for p in pivots:
+            if p["type"] == "HIGH" and p["price"] > entry + risk * min_rr:
+                candidates.append((p["price"], "Old Swing High Liquidity"))
+        if fib_0 > entry + risk * min_rr:
+            candidates.append((fib_0, "Fib 0.00 Swing High"))
+        if fib_n272 > entry + risk * min_rr:
+            candidates.append((fib_n272, "Fib -0.272 External Expansion"))
+        candidates.append((fib_n618, "Fib -0.618 External Expansion"))
 
-        leg = max(imp_extreme - sl_price, risk_dist)
-        ext_target = round(imp_extreme + 0.618 * leg, 8)
-        if ext_target - entry_price < risk_dist * min_rr:
-            ext_target = round(imp_extreme + 1.0 * leg, 8)
-        return ext_target, "Fib -0.618 External Expansion"
+        valid = [(px, lbl) for px, lbl in candidates if (px - entry) / risk >= min_rr]
+        if valid:
+            valid.sort(key=lambda x: x[0])
+            return valid[0]
+        return max(entry + risk * min_rr, fib_n618), "Fib -0.618 External Expansion"
 
     else:
-        for p in ltf_pivots:
-            if p["type"] == "LOW" and p["price"] < imp_extreme * 0.997:
-                candidates.append((float(p["price"]), "LTF External Swing Low"))
-        for lvl in htf_ext_levels:
-            if lvl < imp_extreme * 0.997:
-                candidates.append((float(lvl), "4H External Liquidity Low"))
+        fib_0 = imp_low
+        fib_n272 = imp_low - 0.272 * imp_range
+        fib_n618 = imp_low - 0.618 * imp_range
 
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        for price_lvl, label in candidates:
-            dist = entry_price - price_lvl
-            if min_tp_dist <= dist <= max_tp_dist:
-                return price_lvl, label
+        for l4 in ctx_4h.get("ext_lows", []):
+            if l4 < entry - risk * min_rr:
+                candidates.append((l4, "4H External Liquidity Low"))
+        for p in pivots:
+            if p["type"] == "LOW" and p["price"] < entry - risk * min_rr:
+                candidates.append((p["price"], "Old Swing Low Liquidity"))
+        if fib_0 < entry - risk * min_rr:
+            candidates.append((fib_0, "Fib 0.00 Swing Low"))
+        if fib_n272 < entry - risk * min_rr:
+            candidates.append((fib_n272, "Fib -0.272 External Expansion"))
+        candidates.append((fib_n618, "Fib -0.618 External Expansion"))
 
-        leg = max(sl_price - imp_extreme, risk_dist)
-        ext_target = round(imp_extreme - 0.618 * leg, 8)
-        if entry_price - ext_target < risk_dist * min_rr:
-            ext_target = round(imp_extreme - 1.0 * leg, 8)
-        return ext_target, "Fib -0.618 External Expansion"
+        valid = [(px, lbl) for px, lbl in candidates if (entry - px) / risk >= min_rr]
+        if valid:
+            valid.sort(key=lambda x: x[0], reverse=True)
+            return valid[0]
+        return min(entry - risk * min_rr, fib_n618), "Fib -0.618 External Expansion"
 
 
-def _check_inducement_sweep(
+def build_projected_path(
     df: pd.DataFrame,
-    imp_extreme_idx: int,
     direction: str,
-    zone_top: float,
-    zone_bot: float,
-) -> bool:
+    live_price: float,
+    entry_price: float,
+    tp_price: float,
+    bos_level: float,
+) -> Dict[str, Any]:
     """
-    Checks if price created an internal pullback swing (Inducement / Liquidity) in front
-    of the FVG/Golden Pocket and swept it into the entry zone (Video 11).
+    Constructs a realistic 5-step projected SMC price trajectory (pullback into
+    entry zone -> bounce -> BOS retest -> expansion to TP) for chart overlay.
     """
-    n_closed = len(df) - 1
-    if n_closed - imp_extreme_idx < 4:
-        return False
-
-    sub_pivots = find_fractal_pivots(df.iloc[imp_extreme_idx : n_closed + 1], left=1, right=1)
-    if direction == "LONG":
-        idm_lows = [p["price"] for p in sub_pivots if p["type"] == "LOW" and p["price"] > zone_top]
-        if not idm_lows:
-            return False
-        recent_low = float(df["low"].iloc[max(imp_extreme_idx + 1, n_closed - 5) : n_closed + 1].min())
-        return recent_low < min(idm_lows)
+    last_time = df["open_time"].iloc[-1]
+    if len(df) >= 2:
+        step_delta = df["open_time"].iloc[-1] - df["open_time"].iloc[-2]
     else:
-        idm_highs = [p["price"] for p in sub_pivots if p["type"] == "HIGH" and p["price"] < zone_bot]
-        if not idm_highs:
-            return False
-        recent_high = float(df["high"].iloc[max(imp_extreme_idx + 1, n_closed - 5) : n_closed + 1].max())
-        return recent_high > max(idm_highs)
+        step_delta = pd.Timedelta(hours=1)
 
+    t0 = last_time
+    t1 = last_time + step_delta * 2
+    t2 = last_time + step_delta * 5
+    t3 = last_time + step_delta * 8
+    t4 = last_time + step_delta * 12
 
-def detect_smc_choch_bos_fib(
-    df: pd.DataFrame,
-    pivot_bars: int = 2,
-    htf_ctx: Optional[Dict[str, Any]] = None,
-    min_rr: float = 2.0,
-) -> Dict[str, Any]:
-    """
-    Model 1: CHoCH + BOS + Inducement Liquidity + 0.618-0.786 Fib + FVG/OB + Volume PoC.
-    """
-    if df.empty or len(df) < 70:
-        return {"valid": False}
+    mid_swing = (entry_price + bos_level) / 2.0
+    if direction == "LONG":
+        mid_swing = max(mid_swing, entry_price + (tp_price - entry_price) * 0.45)
+        retest_px = entry_price + (mid_swing - entry_price) * 0.65
+    else:
+        mid_swing = min(mid_swing, entry_price - (entry_price - tp_price) * 0.45)
+        retest_px = entry_price - (entry_price - mid_swing) * 0.65
 
-    pivots = find_fractal_pivots(df, left=pivot_bars, right=pivot_bars)
-    if len(pivots) < 6:
-        return {"valid": False}
-
-    closes = df["close"].values
-    highs = df["high"].values
-    lows = df["low"].values
-    live_price = float(closes[-1])
-    n_closed = len(df) - 1
-    htf_ctx = htf_ctx or {"bias": "NEUTRAL", "ext_highs": [], "ext_lows": []}
-
-    for k in range(len(pivots) - 4, 1, -1):
-        p0, p1, p2, p3, p4 = pivots[k - 1], pivots[k], pivots[k + 1], pivots[k + 2], pivots[k + 3]
-
-        # CASE A: BULLISH CHoCH -> BOS -> PULLBACK TO GOLDEN POCKET + FVG/OB/PoC
-        if (
-            p0["type"] == "HIGH"
-            and p1["type"] == "LOW"
-            and p2["type"] == "HIGH"
-            and p3["type"] == "LOW"
-            and p4["type"] == "HIGH"
-            and p0["price"] > p2["price"]
-            and p1["price"] > p3["price"]
-            and p4["price"] > p2["price"]
-        ):
-            choch_level = p2["price"]
-            bos_level = p4["price"]
-
-            choch_close_idx = next((idx for idx in range(p3["idx"] + 1, p4["idx"] + 1) if closes[idx] > choch_level), None)
-            if choch_close_idx is None:
-                continue
-
-            bos_close_idx = next((idx for idx in range(p4["idx"] + 1, n_closed) if closes[idx] > bos_level), None)
-            if bos_close_idx is None or (n_closed - bos_close_idx) > 48:
-                continue
-
-            rel_peak = int(np.argmax(highs[p4["idx"] : n_closed]))
-            imp_high_idx = p4["idx"] + rel_peak
-            if (n_closed - 1 - imp_high_idx) < 2:
-                continue
-
-            imp_high = float(highs[imp_high_idx])
-            imp_low = float(p3["price"])
-            imp_low_idx = int(p3["idx"])
-            leg_range = imp_high - imp_low
-            if leg_range / max(imp_low, 1e-12) < 0.015:
-                continue
-
-            fib_500 = imp_high - 0.500 * leg_range
-            fib_618 = imp_high - 0.618 * leg_range
-            fib_705 = imp_high - 0.705 * leg_range
-            fib_786 = imp_high - 0.786 * leg_range
-
-            if float(np.min(closes[imp_high_idx + 1 : n_closed])) < fib_786:
-                continue
-
-            deep_fvgs, ob_zone = find_deep_fvgs_and_ob(df, imp_low_idx, imp_high_idx, "LONG", fib_618, fib_786)
-            chosen_fvg = deep_fvgs[-1] if deep_fvgs else None
-            poc_lvl = compute_volume_poc(df, imp_low_idx, imp_high_idx)
-            poc_in_gp = poc_lvl is not None and (fib_786 * 0.995 <= poc_lvl <= fib_618 * 1.005)
-
-            if chosen_fvg:
-                entry_price = round((fib_618 * 0.45) + (chosen_fvg["high"] * 0.55), 8)
-                if poc_in_gp and poc_lvl is not None:
-                    entry_price = round((entry_price * 0.65) + (poc_lvl * 0.35), 8)
-                entry_price = min(max(entry_price, fib_786), fib_618 * 1.003)
-                zone_top = max(fib_618, chosen_fvg["high"])
-                zone_bot = min(fib_786, chosen_fvg["low"])
-            else:
-                entry_price = round((fib_618 * 0.65) + (poc_lvl * 0.35), 8) if (poc_in_gp and poc_lvl) else fib_618
-                zone_top = fib_618
-                zone_bot = fib_786
-
-            sl_base = min(fib_786, zone_bot, ob_zone["low"] if ob_zone else fib_786)
-            sl_price = round(sl_base * 0.9965, 8)
-            if entry_price <= sl_price or live_price <= sl_price:
-                continue
-
-            prior_pivots = [p for p in pivots if p["idx"] < imp_low_idx]
-            tp_price, tp_label = _select_external_liquidity_tp(
-                "LONG", entry_price, sl_price, imp_high, prior_pivots, htf_ctx.get("ext_highs", []), min_rr
-            )
-            if tp_price <= max(live_price * 1.005, imp_high):
-                continue
-
-            has_idm = _check_inducement_sweep(df, imp_high_idx, "LONG", zone_top, zone_bot)
-            return {
-                "valid": True,
-                "model": "BOS + Fib + FVG/OB",
-                "direction": "LONG",
-                "choch_level": choch_level,
-                "bos_level": bos_level,
-                "imp_low": imp_low,
-                "imp_high": imp_high,
-                "fib_500": fib_500,
-                "fib_618": fib_618,
-                "fib_705": fib_705,
-                "fib_786": fib_786,
-                "fvg": chosen_fvg,
-                "ob": ob_zone,
-                "poc": poc_lvl if poc_in_gp else None,
-                "has_idm": has_idm,
-                "zone_top": zone_top,
-                "zone_bot": zone_bot,
-                "entry": entry_price,
-                "sl": sl_price,
-                "tp": tp_price,
-                "tp_label": tp_label,
-                "live_price": live_price,
-            }
-        # CASE B: BEARISH CHoCH -> BOS -> PULLBACK TO GOLDEN POCKET + FVG/OB/PoC
-        if (
-            p0["type"] == "LOW"
-            and p1["type"] == "HIGH"
-            and p2["type"] == "LOW"
-            and p3["type"] == "HIGH"
-            and p4["type"] == "LOW"
-            and p0["price"] < p2["price"]
-            and p1["price"] < p3["price"]
-            and p4["price"] < p2["price"]
-        ):
-            choch_level = p2["price"]
-            bos_level = p4["price"]
-
-            choch_close_idx = next((idx for idx in range(p3["idx"] + 1, p4["idx"] + 1) if closes[idx] < choch_level), None)
-            if choch_close_idx is None:
-                continue
-
-            bos_close_idx = next((idx for idx in range(p4["idx"] + 1, n_closed) if closes[idx] < bos_level), None)
-            if bos_close_idx is None or (n_closed - bos_close_idx) > 48:
-                continue
-
-            rel_trough = int(np.argmin(lows[p4["idx"] : n_closed]))
-            imp_low_idx = p4["idx"] + rel_trough
-            if (n_closed - 1 - imp_low_idx) < 2:
-                continue
-
-            imp_low = float(lows[imp_low_idx])
-            imp_high = float(p3["price"])
-            imp_high_idx = int(p3["idx"])
-            leg_range = imp_high - imp_low
-            if leg_range / max(imp_low, 1e-12) < 0.015:
-                continue
-
-            fib_500 = imp_low + 0.500 * leg_range
-            fib_618 = imp_low + 0.618 * leg_range
-            fib_705 = imp_low + 0.705 * leg_range
-            fib_786 = imp_low + 0.786 * leg_range
-
-            if float(np.max(closes[imp_low_idx + 1 : n_closed])) > fib_786:
-                continue
-
-            deep_fvgs, ob_zone = find_deep_fvgs_and_ob(df, imp_high_idx, imp_low_idx, "SHORT", fib_618, fib_786)
-            chosen_fvg = deep_fvgs[-1] if deep_fvgs else None
-            poc_lvl = compute_volume_poc(df, imp_high_idx, imp_low_idx)
-            poc_in_gp = poc_lvl is not None and (fib_618 * 0.995 <= poc_lvl <= fib_786 * 1.005)
-
-            if chosen_fvg:
-                entry_price = round((fib_618 * 0.45) + (chosen_fvg["low"] * 0.55), 8)
-                if poc_in_gp and poc_lvl is not None:
-                    entry_price = round((entry_price * 0.65) + (poc_lvl * 0.35), 8)
-                entry_price = max(min(entry_price, fib_786), fib_618 * 0.997)
-                zone_top = max(fib_786, chosen_fvg["high"])
-                zone_bot = min(fib_618, chosen_fvg["low"])
-            else:
-                entry_price = round((fib_618 * 0.65) + (poc_lvl * 0.35), 8) if (poc_in_gp and poc_lvl) else fib_618
-                zone_top = fib_786
-                zone_bot = fib_618
-
-            sl_base = max(fib_786, zone_top, ob_zone["high"] if ob_zone else fib_786)
-            sl_price = round(sl_base * 1.0035, 8)
-            if entry_price >= sl_price or live_price >= sl_price:
-                continue
-
-            prior_pivots = [p for p in pivots if p["idx"] < imp_high_idx]
-            tp_price, tp_label = _select_external_liquidity_tp(
-                "SHORT", entry_price, sl_price, imp_low, prior_pivots, htf_ctx.get("ext_lows", []), min_rr
-            )
-            if tp_price >= min(live_price * 0.995, imp_low):
-                continue
-
-            has_idm = _check_inducement_sweep(df, imp_low_idx, "SHORT", zone_top, zone_bot)
-            return {
-                "valid": True,
-                "model": "BOS + Fib + FVG/OB",
-                "direction": "SHORT",
-                "choch_level": choch_level,
-                "bos_level": bos_level,
-                "imp_low": imp_low,
-                "imp_high": imp_high,
-                "fib_500": fib_500,
-                "fib_618": fib_618,
-                "fib_705": fib_705,
-                "fib_786": fib_786,
-                "fvg": chosen_fvg,
-                "ob": ob_zone,
-                "poc": poc_lvl if poc_in_gp else None,
-                "has_idm": has_idm,
-                "zone_top": zone_top,
-                "zone_bot": zone_bot,
-                "entry": entry_price,
-                "sl": sl_price,
-                "tp": tp_price,
-                "tp_label": tp_label,
-                "live_price": live_price,
-            }
-
-    return {"valid": False}
-
-
-def detect_amd_ifvg_poc_setup(
-    df: pd.DataFrame,
-    htf_ctx: Optional[Dict[str, Any]] = None,
-    min_rr: float = 2.0,
-) -> Dict[str, Any]:
-    """
-    Model 2 (Videos 2, 6, 9, 10): Accumulation Range -> Manipulation Liquidity Sweep
-    -> Inverse FVG (IFVG) + Volume PoC Retest -> External Distribution Target.
-    """
-    if df.empty or len(df) < 60:
-        return {"valid": False}
-
-    n_closed = len(df) - 1
-    live_price = float(df.iloc[-1]["close"])
-    htf_ctx = htf_ctx or {"bias": "NEUTRAL", "ext_highs": [], "ext_lows": []}
-    pivots = find_fractal_pivots(df, left=2, right=2)
-
-    # Scan recent 14-to-28 candle consolidation box followed by manipulation sweep in last 14 candles
-    for box_len in (18, 24):
-        box_end = n_closed - 8
-        box_start = box_end - box_len
-        if box_start < 10:
-            continue
-
-        acc_df = df.iloc[box_start:box_end]
-        acc_high = float(acc_df["high"].max())
-        acc_low = float(acc_df["low"].min())
-        acc_range = acc_high - acc_low
-        if acc_range <= 0 or (acc_range / max(acc_low, 1e-12)) > 0.065 or (acc_range / max(acc_low, 1e-12)) < 0.008:
-            continue
-
-        poc_lvl = compute_volume_poc(df, box_start, box_end)
-        post_df = df.iloc[box_end:n_closed]
-        if len(post_df) < 4:
-            continue
-
-        # BULLISH AMD: Manipulation sweeps below acc_low, then reclaims above acc_low + PoC
-        post_low = float(post_df["low"].min())
-        if post_low < acc_low * 0.9985 and float(post_df["close"].iloc[-1]) > acc_low:
-            sweep_rel = int(np.argmin(post_df["low"].values))
-            sweep_idx = box_end + sweep_rel
-            if sweep_rel < 1 or (len(post_df) - 1 - sweep_rel) < 1:
-                continue
-
-            # Check for Bearish FVG on the drop that got inverted (closed above) on the reclaim
-            ifvg_zone = None
-            for i in range(max(box_end - 2, 1), sweep_idx):
-                if float(df.iloc[i + 1]["high"]) < float(df.iloc[i - 1]["low"]):
-                    g_low = float(df.iloc[i + 1]["high"])
-                    g_high = float(df.iloc[i - 1]["low"])
-                    if float(post_df["close"].max()) > g_high:
-                        ifvg_zone = {"idx": i, "low": g_low, "high": g_high}
-
-            if ifvg_zone is None and poc_lvl is None:
-                continue
-
-            anchor = ifvg_zone["high"] if ifvg_zone else float(poc_lvl)
-            entry_price = round((anchor * 0.6) + (float(poc_lvl) * 0.4), 8) if poc_lvl else round(anchor, 8)
-            sl_price = round(post_low * 0.9965, 8)
-            if entry_price <= sl_price or live_price <= sl_price:
-                continue
-
-            prior_pivots = [p for p in pivots if p["idx"] < box_start]
-            tp_price, tp_label = _select_external_liquidity_tp(
-                "LONG", entry_price, sl_price, acc_high, prior_pivots, htf_ctx.get("ext_highs", []), min_rr
-            )
-            if tp_price <= max(live_price * 1.005, acc_high):
-                continue
-
-            return {
-                "valid": True,
-                "model": "AMD + IFVG + PoC",
-                "direction": "LONG",
-                "choch_level": acc_low,
-                "bos_level": acc_high,
-                "imp_low": post_low,
-                "imp_high": acc_high,
-                "fib_500": (acc_high + post_low) / 2.0,
-                "fib_618": entry_price,
-                "fib_705": round((entry_price + post_low) / 2.0, 8),
-                "fib_786": round(post_low + 0.214 * (acc_high - post_low), 8),
-                "fvg": ifvg_zone,
-                "ob": None,
-                "poc": poc_lvl,
-                "has_idm": True,
-                "zone_top": max(entry_price * 1.002, ifvg_zone["high"] if ifvg_zone else entry_price),
-                "zone_bot": min(entry_price * 0.998, ifvg_zone["low"] if ifvg_zone else entry_price),
-                "entry": entry_price,
-                "sl": sl_price,
-                "tp": tp_price,
-                "tp_label": f"AMD Distribution ({tp_label})",
-                "live_price": live_price,
-            }
-
-        # BEARISH AMD: Manipulation sweeps above acc_high, then reclaims below acc_high + PoC
-        post_high = float(post_df["high"].max())
-        if post_high > acc_high * 1.0015 and float(post_df["close"].iloc[-1]) < acc_high:
-            sweep_rel = int(np.argmax(post_df["high"].values))
-            sweep_idx = box_end + sweep_rel
-            if sweep_rel < 1 or (len(post_df) - 1 - sweep_rel) < 1:
-                continue
-
-            ifvg_zone = None
-            for i in range(max(box_end - 2, 1), sweep_idx):
-                if float(df.iloc[i + 1]["low"]) > float(df.iloc[i - 1]["high"]):
-                    g_low = float(df.iloc[i - 1]["high"])
-                    g_high = float(df.iloc[i + 1]["low"])
-                    if float(post_df["close"].min()) < g_low:
-                        ifvg_zone = {"idx": i, "low": g_low, "high": g_high}
-
-            if ifvg_zone is None and poc_lvl is None:
-                continue
-
-            anchor = ifvg_zone["low"] if ifvg_zone else float(poc_lvl)
-            entry_price = round((anchor * 0.6) + (float(poc_lvl) * 0.4), 8) if poc_lvl else round(anchor, 8)
-            sl_price = round(post_high * 1.0035, 8)
-            if entry_price >= sl_price or live_price >= sl_price:
-                continue
-
-            prior_pivots = [p for p in pivots if p["idx"] < box_start]
-            tp_price, tp_label = _select_external_liquidity_tp(
-                "SHORT", entry_price, sl_price, acc_low, prior_pivots, htf_ctx.get("ext_lows", []), min_rr
-            )
-            if tp_price >= min(live_price * 0.995, acc_low):
-                continue
-
-            return {
-                "valid": True,
-                "model": "AMD + IFVG + PoC",
-                "direction": "SHORT",
-                "choch_level": acc_high,
-                "bos_level": acc_low,
-                "imp_low": acc_low,
-                "imp_high": post_high,
-                "fib_500": (post_high + acc_low) / 2.0,
-                "fib_618": entry_price,
-                "fib_705": round((entry_price + post_high) / 2.0, 8),
-                "fib_786": round(post_high - 0.214 * (post_high - acc_low), 8),
-                "fvg": ifvg_zone,
-                "ob": None,
-                "poc": poc_lvl,
-                "has_idm": True,
-                "zone_top": max(entry_price * 1.002, ifvg_zone["high"] if ifvg_zone else entry_price),
-                "zone_bot": min(entry_price * 0.998, ifvg_zone["low"] if ifvg_zone else entry_price),
-                "entry": entry_price,
-                "sl": sl_price,
-                "tp": tp_price,
-                "tp_label": f"AMD Distribution ({tp_label})",
-                "live_price": live_price,
-            }
-
-    return {"valid": False}
-def send_telegram_smc_alert(bot_token: str, chat_id: str, item: Dict[str, Any], timeframe: str) -> bool:
-    """
-    Sends a formatted Institutional SMC alert to Telegram.
-    """
-    if not bot_token or not chat_id:
-        return False
-
-    tf_disp = str(item.get("timeframe", timeframe)).upper()
-    side_icon = "🟢 LONG" if item.get("side") == "LONG" else "🔴 SHORT"
-    msg = (
-        f"📐 <b>CONFIRMED SMC SIGNAL ({tf_disp})</b>\n"
-        f"Pair: <b>{item['symbol']}</b> | {side_icon}\n"
-        f"Model: <b>{item.get('model', 'SMC')}</b> | Status: <b>{item['status']}</b>\n"
-        f"4H Trend: <b>{item.get('trend_4h', 'N/A')}</b> | Score: <b>{item['score']}/100</b>\n\n"
-        f"⏰ <b>Action:</b> {item['entry_timing']}\n\n"
-        f"• Live Price: <code>{fmt_price(item['live_price'])}</code> ({item.get('dist_pct', 0):.2f}% away)\n"
-        f"• Entry Price: <code>{fmt_price(item['entry'])}</code>\n"
-        f"• Stop Loss (SL): <code>{fmt_price(item['sl'])}</code>\n"
-        f"• Take Profit ({item.get('tp_label', 'External Liquidity')}): <code>{fmt_price(item['tp'])}</code> (R:R 1:{item['rr']})\n"
-        f"• Margin (Isolated): <b>${item['margin_usd']:.2f}</b> ({item['leverage']}x) | Est. Profit: <b>+${item['reward_usd']:.2f}</b> (Risk: -${item['risk_usd']:.2f})"
-    )
-    tg_base = "https://" + "api.telegram.org"
-    url = f"{tg_base}/bot{bot_token.strip()}/sendMessage"
-    try:
-        r = requests.post(
-            url,
-            json={"chat_id": str(chat_id).strip(), "text": msg, "parse_mode": "HTML"},
-            timeout=6,
-        )
-        return r.status_code == 200
-    except Exception:
-        return False
-
-
+    return {
+        "times": [t0, t1, t2, t3, t4],
+        "prices": [live_price, entry_price, mid_swing, retest_px, tp_price],
+    }
 def analyze_smc_coin(
     session: requests.Session,
     symbol: str,
     timeframe: str = "1h",
-    account_balance: float = 500.0,
-    risk_pct: float = 2.0,
-    leverage: int = 10,
-    pivot_bars: int = 2,
-    use_4h_filter: bool = True,
+    pivot_left_right: int = 2,
+    require_4h_align: bool = True,
     min_rr: float = 2.0,
-    htf_cache: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> Dict[str, Any]:
-    base_empty = {
-        "symbol": symbol,
-        "timeframe": timeframe,
-        "model": "-",
-        "status": "NO DATA",
-        "side": "-",
-        "trend_4h": "-",
-        "entry_timing": "Exchange data unavailable.",
-        "score": 0,
-        "live_price": 0.0,
-        "entry": 0.0,
-        "sl": 0.0,
-        "tp": 0.0,
-        "tp_label": "-",
-        "rr": 0.0,
-        "dist_pct": 999.0,
-        "margin_usd": 0.0,
-        "position_usd": 0.0,
-        "risk_usd": 0.0,
-        "reward_usd": 0.0,
-        "leverage": leverage,
-        "fvg_status": "-",
-        "df": pd.DataFrame(),
-        "smc": {},
-    }
-    try:
-        df = fetch_klines(session, symbol, interval=timeframe, limit=210)
-        if df.empty or len(df) < 70:
-            return base_empty
+    max_dist_pct: float = 2.0,
+    margin_usd: float = 20.0,
+    leverage: int = 10,
+    risk_pct_balance: float = 2.0,
+    account_balance: float = 500.0,
+    df_override: Optional[pd.DataFrame] = None,
+    ctx_4h_override: Optional[Dict[str, Any]] = None,
+) -> Optional[Dict[str, Any]]:
+    df = df_override if (df_override is not None and not df_override.empty) else fetch_klines(session, symbol, interval=timeframe, limit=210)
+    if df.empty or len(df) < 60:
+        return None
 
-        live_price = float(df.iloc[-1]["close"])
-        if htf_cache is not None and symbol in htf_cache:
-            htf_ctx = htf_cache[symbol]
-        else:
-            df_4h_pre = df if timeframe == "4h" else None
-            htf_ctx = get_4h_context(session, symbol, df_4h_override=df_4h_pre)
-            if htf_cache is not None:
-                htf_cache[symbol] = htf_ctx
+    live_price = float(df["close"].iloc[-1])
+    if live_price <= 0:
+        return None
 
-        trend_4h = htf_ctx.get("bias", "NEUTRAL")
+    ctx_4h = ctx_4h_override if ctx_4h_override is not None else get_4h_context(session, symbol)
+    bias_4h = ctx_4h["bias"]
 
-        # Try Model 1 (BOS + Inducement + Fib + FVG/OB/PoC), then Model 2 (AMD + IFVG + PoC)
-        smc = detect_smc_choch_bos_fib(df, pivot_bars=pivot_bars, htf_ctx=htf_ctx, min_rr=min_rr)
-        if not smc.get("valid"):
-            smc = detect_amd_ifvg_poc_setup(df, htf_ctx=htf_ctx, min_rr=min_rr)
+    pivots = find_fractal_pivots(df, left=pivot_left_right, right=pivot_left_right)
+    if len(pivots) < 4:
+        return None
 
-        if not smc.get("valid"):
-            out = dict(base_empty)
-            out["status"] = "NO STRUCTURE"
-            out["trend_4h"] = trend_4h
-            out["entry_timing"] = "No fresh BOS+FVG or AMD+IFVG setup on chart."
-            out["live_price"] = live_price
-            out["df"] = df
-            return out
+    direction = None
+    bos_level = None
+    choch_level = None
+    imp_start_idx = None
+    imp_end_idx = None
+    imp_low = None
+    imp_high = None
 
-        direction = smc["direction"]
-        model_name = smc.get("model", "SMC")
-        entry = float(smc["entry"])
-        sl = float(smc["sl"])
-        tp = float(smc["tp"])
-        tp_label = smc.get("tp_label", "External Liquidity")
-        zone_top = float(smc["zone_top"])
-        zone_bot = float(smc["zone_bot"])
+    last_p = pivots[-1]
+    prev_same = None
+    prev_opp = None
+    for p in reversed(pivots[:-1]):
+        if p["type"] == last_p["type"] and prev_same is None:
+            prev_same = p
+        elif p["type"] != last_p["type"] and prev_opp is None:
+            prev_opp = p
+        if prev_same and prev_opp:
+            break
 
-        sl_dist_pct = abs(entry - sl) / max(entry, 1e-12)
-        tp_dist_pct = abs(tp - entry) / max(entry, 1e-12)
-        rr = round(tp_dist_pct / max(sl_dist_pct, 1e-6), 2)
-        abs_dist_pct = round(abs((live_price - entry) / max(entry, 1e-12)) * 100.0, 2)
+    if not prev_same or not prev_opp:
+        return None
 
-        if rr < min_rr:
-            out = dict(base_empty)
-            out["status"] = f"FILTERED (R:R 1:{rr} < {min_rr})"
-            out["model"] = model_name
-            out["side"] = direction
-            out["trend_4h"] = trend_4h
-            out["live_price"] = live_price
-            out["entry"] = entry
-            out["sl"] = sl
-            out["tp"] = tp
-            out["tp_label"] = tp_label
-            out["rr"] = rr
-            out["dist_pct"] = abs_dist_pct
-            out["df"] = df
-            return out
+    if last_p["type"] == "HIGH" and last_p["price"] > prev_same["price"]:
+        direction = "LONG"
+        bos_level = prev_same["price"]
+        choch_level = prev_opp["price"]
+        imp_start_idx = prev_opp["idx"]
+        imp_end_idx = last_p["idx"]
+        imp_low = prev_opp["price"]
+        imp_high = last_p["price"]
+    elif last_p["type"] == "LOW" and last_p["price"] < prev_same["price"]:
+        direction = "SHORT"
+        bos_level = prev_same["price"]
+        choch_level = prev_opp["price"]
+        imp_start_idx = prev_opp["idx"]
+        imp_end_idx = last_p["idx"]
+        imp_low = last_p["price"]
+        imp_high = prev_opp["price"]
+    else:
+        return None
 
-        if use_4h_filter:
-            if (direction == "LONG" and trend_4h != "BULLISH") or (direction == "SHORT" and trend_4h != "BEARISH"):
-                out = dict(base_empty)
-                out["status"] = f"FILTERED (4H {trend_4h})"
-                out["model"] = model_name
-                out["side"] = direction
-                out["trend_4h"] = trend_4h
-                out["live_price"] = live_price
-                out["entry"] = entry
-                out["sl"] = sl
-                out["tp"] = tp
-                out["tp_label"] = tp_label
-                out["rr"] = rr
-                out["dist_pct"] = abs_dist_pct
-                out["df"] = df
-                return out
+    if require_4h_align:
+        if direction == "LONG" and bias_4h == "BEARISH":
+            return None
+        if direction == "SHORT" and bias_4h == "BULLISH":
+            return None
 
-        risk_usd = round(account_balance * (risk_pct / 100.0), 2)
-        raw_position_usd = risk_usd / max(sl_dist_pct, 0.002)
-        max_position_usd = account_balance * leverage * 0.90
-        position_usd = round(min(raw_position_usd, max_position_usd), 2)
-        margin_usd = round(position_usd / max(leverage, 1), 2)
-        actual_risk_usd = round(position_usd * sl_dist_pct, 2)
-        reward_usd = round(position_usd * tp_dist_pct, 2)
+    imp_range = imp_high - imp_low
+    if imp_range <= 0 or (imp_range / live_price) < 0.008:
+        return None
 
-        in_zone = (zone_bot * 0.9985) <= live_price <= (zone_top * 1.0015)
+    if direction == "LONG":
+        fib_618 = imp_high - 0.618 * imp_range
+        fib_786 = imp_high - 0.786 * imp_range
+        zone_high = fib_618
+        zone_low = fib_786
+    else:
+        fib_618 = imp_low + 0.618 * imp_range
+        fib_786 = imp_low + 0.786 * imp_range
+        zone_low = fib_618
+        zone_high = fib_786
 
-        last_closed = df.iloc[-2]
-        live_candle = df.iloc[-1]
-        if direction == "LONG":
-            has_rejection = (
-                float(live_candle["close"]) > float(live_candle["open"])
-                or float(last_closed["close"]) > float(last_closed["open"])
-            )
-        else:
-            has_rejection = (
-                float(live_candle["close"]) < float(live_candle["open"])
-                or float(last_closed["close"]) < float(last_closed["open"])
-            )
+    fvgs, ob_zone = find_deep_fvgs_and_ob(df, imp_start_idx, imp_end_idx, direction, fib_618, fib_786)
+    vol_poc = compute_volume_poc(df, imp_start_idx, len(df) - 1)
+    idm = detect_inducement_sweep(df, imp_start_idx, direction, zone_low, zone_high)
 
-        if in_zone and has_rejection:
-            status = "ENTER NOW (IN ZONE)"
-            entry_timing = (
-                f"CONFIRMED BOUNCE ({abs_dist_pct:.2f}% from entry): Price ({fmt_price(live_price)}) is rejecting the {model_name} zone. "
-                f"Enter {direction} around {fmt_price(entry)} targeting {tp_label} ({fmt_price(tp)})."
-            )
-        elif in_zone and not has_rejection:
-            status = "WAIT FOR REJECTION"
-            entry_timing = (
-                f"IN ZONE — WAIT FOR CANDLE BOUNCE: Price ({fmt_price(live_price)}) reached the zone, "
-                f"but no {direction} rejection candle has closed yet."
-            )
-        elif direction == "LONG" and live_price > zone_top:
-            status = "LIMIT ORDER READY"
-            entry_timing = (
-                f"NEAR ENTRY ({abs_dist_pct:.2f}% pullback needed): Place Buy Limit at {fmt_price(entry)} "
-                f"({model_name}) targeting {tp_label} ({fmt_price(tp)})."
-            )
-        elif direction == "SHORT" and live_price < zone_bot:
-            status = "LIMIT ORDER READY"
-            entry_timing = (
-                f"NEAR ENTRY ({abs_dist_pct:.2f}% rally needed): Place Sell Limit at {fmt_price(entry)} "
-                f"({model_name}) targeting {tp_label} ({fmt_price(tp)})."
-            )
-        else:
-            status = "DEEP RETRACEMENT"
-            entry_timing = (
-                f"DEEP ZONE ({abs_dist_pct:.2f}% from ideal entry): "
-                f"Wait for {direction} rejection candle near {fmt_price(entry)} before SL {fmt_price(sl)}."
-            )
+    entry_price = (fib_618 + fib_786) / 2.0
+    confluences = ["BOS", "Fib 0.618–0.786"]
 
-        confluences: List[str] = []
-        score = 58
-        if smc.get("has_idm"):
-            score += 10
-            confluences.append("IDM Sweep")
-        if smc.get("fvg") is not None:
-            score += 10
-            confluences.append("IFVG" if "AMD" in model_name else "FVG")
-        if smc.get("ob") is not None:
-            score += 7
-            confluences.append("OB")
-        if smc.get("poc") is not None:
-            score += 8
+    if fvgs:
+        best_fvg = fvgs[-1]
+        entry_price = (entry_price + best_fvg["mid"]) / 2.0
+        confluences.append("FVG")
+
+    if ob_zone:
+        ob_mid = (ob_zone["low"] + ob_zone["high"]) / 2.0
+        entry_price = (entry_price * 0.65) + (ob_mid * 0.35)
+        confluences.append("OB")
+
+    if vol_poc is not None:
+        if zone_low * 0.992 <= vol_poc <= zone_high * 1.008:
+            entry_price = (entry_price * 0.75) + (vol_poc * 0.25)
             confluences.append("Vol PoC")
-        if rr >= 3.0:
-            score += 7
-        elif rr >= 2.0:
-            score += 4
-        if in_zone and has_rejection:
-            score += 8
 
-        zone_desc = " + ".join(confluences) if confluences else "Fib 0.618 Pocket"
+    if idm["swept"]:
+        confluences.insert(0, "IDM Sweep")
 
-        return {
-            "symbol": symbol,
-            "timeframe": timeframe,
-            "model": model_name,
-            "status": status,
-            "side": direction,
-            "trend_4h": trend_4h,
-            "entry_timing": entry_timing,
-            "score": min(100, score),
-            "live_price": live_price,
-            "entry": entry,
-            "sl": sl,
-            "tp": tp,
-            "tp_label": tp_label,
-            "rr": rr,
-            "dist_pct": abs_dist_pct,
-            "margin_usd": margin_usd,
-            "position_usd": position_usd,
-            "risk_usd": actual_risk_usd,
-            "reward_usd": reward_usd,
-            "leverage": leverage,
-            "fvg_status": zone_desc,
-            "df": df,
-            "smc": smc,
-        }
-    except Exception as exc:
-        out = dict(base_empty)
-        out["status"] = "ERROR"
-        out["entry_timing"] = f"Error: {str(exc)[:60]}"
-        return out
+    tr = pd.concat(
+        [
+            df["high"] - df["low"],
+            (df["high"] - df["close"].shift(1)).abs(),
+            (df["low"] - df["close"].shift(1)).abs(),
+        ],
+        axis=1,
+    ).max(axis=1)
+    atr = float(tr.rolling(14).mean().iloc[-1])
+    if np.isnan(atr) or atr <= 0:
+        atr = imp_range * 0.12
 
+    if direction == "LONG":
+        struct_low = imp_low
+        if ob_zone:
+            struct_low = min(struct_low, ob_zone["low"])
+        if idm["swept"] and idm["sweep_price"] is not None:
+            struct_low = min(struct_low, idm["sweep_price"])
+        sl_price = struct_low - (0.35 * atr)
+        if sl_price >= entry_price:
+            sl_price = entry_price - max(atr, entry_price * 0.008)
+    else:
+        struct_high = imp_high
+        if ob_zone:
+            struct_high = max(struct_high, ob_zone["high"])
+        if idm["swept"] and idm["sweep_price"] is not None:
+            struct_high = max(struct_high, idm["sweep_price"])
+        sl_price = struct_high + (0.35 * atr)
+        if sl_price <= entry_price:
+            sl_price = entry_price + max(atr, entry_price * 0.008)
 
+    tp_price, tp_label = pick_external_tp(
+        direction=direction,
+        entry=entry_price,
+        sl=sl_price,
+        imp_low=imp_low,
+        imp_high=imp_high,
+        pivots=pivots,
+        ctx_4h=ctx_4h,
+        min_rr=min_rr,
+    )
+
+    risk_dist = abs(entry_price - sl_price)
+    reward_dist = abs(tp_price - entry_price)
+    if risk_dist <= 0:
+        return None
+    rr = round(reward_dist / risk_dist, 2)
+    if rr < min_rr:
+        return None
+
+    dist_pct = ((live_price - entry_price) / entry_price) * 100.0
+    abs_dist_pct = round(abs(dist_pct), 2)
+    if abs_dist_pct > max_dist_pct:
+        return None
+
+    tp_move_pct = round((reward_dist / entry_price) * 100.0, 2)
+    if timeframe == "15m":
+        if tp_move_pct <= 2.5:
+            est_time = "Est. 30m–2h (Scalp)"
+        elif tp_move_pct <= 5.5:
+            est_time = "Est. 2h–6h (Intraday)"
+        else:
+            est_time = "Est. 6h–18h (Extended)"
+    elif timeframe == "1h":
+        if tp_move_pct <= 4.5:
+            est_time = "Est. 3h–10h (Intraday)"
+        elif tp_move_pct <= 10.0:
+            est_time = "Est. 10h–24h (Short Swing)"
+        else:
+            est_time = "Est. 1–3 Days (Swing)"
+    else:
+        if tp_move_pct <= 8.0:
+            est_time = "Est. 1–2 Days (Swing)"
+        else:
+            est_time = "Est. 2–5 Days (Macro Swing)"
+
+    last_c = df.iloc[-1]
+    prev_c = df.iloc[-2]
+    is_bull_rej = float(last_c["close"]) > float(last_c["open"]) and float(last_c["low"]) <= zone_high * 1.003
+    is_bear_rej = float(last_c["close"]) < float(last_c["open"]) and float(last_c["high"]) >= zone_low * 0.997
+
+    in_zone = (zone_low * 0.996) <= live_price <= (zone_high * 1.004)
+    if direction == "LONG":
+        if in_zone and (is_bull_rej or float(last_c["close"]) > float(prev_c["close"])):
+            entry_status = "ENTER NOW (IN ZONE)"
+            when_to_enter = (
+                f"CONFIRMED BOUNCE ({abs_dist_pct}% from entry): Price ({fmt_price(live_price)}) is rejecting the "
+                f"{' + '.join(confluences[:3])} zone. Enter LONG around {fmt_price(entry_price)} targeting {tp_label} ({fmt_price(tp_price)})."
+            )
+        elif in_zone:
+            entry_status = "IN ZONE — WATCH CANDLE"
+            when_to_enter = (
+                f"AT ZONE ({abs_dist_pct}% away): Wait for a bullish 15m/1H rejection candle above {fmt_price(zone_low)} "
+                f"before entering LONG at {fmt_price(entry_price)}."
+            )
+        else:
+            entry_status = f"LIMIT ORDER ({abs_dist_pct}% AWAY)"
+            when_to_enter = (
+                f"PENDING PULLBACK ({abs_dist_pct}% away): Set a Limit LONG at {fmt_price(entry_price)} inside the "
+                f"Golden Pocket ({fmt_price(zone_low)}–{fmt_price(zone_high)}). Do not chase at {fmt_price(live_price)}."
+            )
+    else:
+        if in_zone and (is_bear_rej or float(last_c["close"]) < float(prev_c["close"])):
+            entry_status = "ENTER NOW (IN ZONE)"
+            when_to_enter = (
+                f"CONFIRMED REJECTION ({abs_dist_pct}% from entry): Price ({fmt_price(live_price)}) is rejecting the "
+                f"{' + '.join(confluences[:3])} zone. Enter SHORT around {fmt_price(entry_price)} targeting {tp_label} ({fmt_price(tp_price)})."
+            )
+        elif in_zone:
+            entry_status = "IN ZONE — WATCH CANDLE"
+            when_to_enter = (
+                f"AT ZONE ({abs_dist_pct}% away): Wait for a bearish 15m/1H rejection candle below {fmt_price(zone_high)} "
+                f"before entering SHORT at {fmt_price(entry_price)}."
+            )
+        else:
+            entry_status = f"LIMIT ORDER ({abs_dist_pct}% AWAY)"
+            when_to_enter = (
+                f"PENDING RALLY ({abs_dist_pct}% away): Set a Limit SHORT at {fmt_price(entry_price)} inside the "
+                f"Golden Pocket ({fmt_price(zone_low)}–{fmt_price(zone_high)}). Do not chase at {fmt_price(live_price)}."
+            )
+
+    score = 55
+    if idm["swept"]:
+        score += 15
+    if fvgs:
+        score += 10
+    if ob_zone:
+        score += 8
+    if vol_poc is not None and (zone_low * 0.992 <= vol_poc <= zone_high * 1.008):
+        score += 7
+    if (direction == "LONG" and bias_4h == "BULLISH") or (direction == "SHORT" and bias_4h == "BEARISH"):
+        score += 5
+    if abs_dist_pct <= 0.6:
+        score += 5
+    score = min(100, score)
+
+    sl_pct_move = risk_dist / entry_price
+    tp_pct_move = reward_dist / entry_price
+
+    max_risk_usd = round(account_balance * (risk_pct_balance / 100.0), 2)
+    risk_capped_notional = max_risk_usd / sl_pct_move if sl_pct_move > 0 else margin_usd * leverage
+    user_notional = margin_usd * leverage
+    effective_notional = min(user_notional, risk_capped_notional)
+    rec_margin = round(effective_notional / max(leverage, 1), 2)
+
+    est_profit_usd = round(effective_notional * tp_pct_move, 2)
+    est_loss_usd = round(effective_notional * sl_pct_move, 2)
+
+    projected = build_projected_path(df, direction, live_price, entry_price, tp_price, bos_level)
+
+    return {
+        "symbol": symbol,
+        "timeframe": timeframe.upper(),
+        "direction": direction,
+        "setup_title": f"{' + '.join(confluences[:3])}",
+        "confluences": " + ".join(confluences),
+        "score": score,
+        "bias_4h": bias_4h,
+        "entry_status": entry_status,
+        "when_to_enter": when_to_enter,
+        "live_price": live_price,
+        "entry": entry_price,
+        "sl": sl_price,
+        "tp": tp_price,
+        "tp_label": tp_label,
+        "tp_move_pct": tp_move_pct,
+        "est_time": est_time,
+        "rr": rr,
+        "dist_pct": abs_dist_pct,
+        "bos_level": bos_level,
+        "choch_level": choch_level,
+        "fib_618": fib_618,
+        "fib_786": fib_786,
+        "zone_low": zone_low,
+        "zone_high": zone_high,
+        "fvgs": fvgs,
+        "ob_zone": ob_zone,
+        "vol_poc": vol_poc,
+        "idm": idm,
+        "rec_margin": rec_margin,
+        "leverage": leverage,
+        "est_profit": est_profit_usd,
+        "est_loss": est_loss_usd,
+        "df": df.tail(110).copy(),
+        "projected": projected,
+    }
 def run_smc_scanner(
     coins: List[str],
-    timeframes: List[str] | str = "1h",
-    account_balance: float = 500.0,
-    risk_pct: float = 2.0,
-    leverage: int = 10,
-    pivot_bars: int = 2,
-    use_4h_filter: bool = True,
+    timeframe: str = "1h",
+    pivot_left_right: int = 2,
+    require_4h_align: bool = True,
     min_rr: float = 2.0,
+    max_dist_pct: float = 2.0,
+    margin_usd: float = 20.0,
+    leverage: int = 10,
+    risk_pct_balance: float = 2.0,
+    account_balance: float = 500.0,
 ) -> List[Dict[str, Any]]:
-    tf_list = [timeframes] if isinstance(timeframes, str) else list(timeframes)
-    if not tf_list:
-        tf_list = ["15m", "1h", "4h"]
-
     session = make_session()
-    htf_cache: Dict[str, Dict[str, Any]] = {}
     results: List[Dict[str, Any]] = []
 
-    tasks = [(sym, tf) for sym in coins for tf in tf_list]
-    with ThreadPoolExecutor(max_workers=12) as pool:
+    with ThreadPoolExecutor(max_workers=8) as pool:
         futures = {
             pool.submit(
                 analyze_smc_coin,
-                session,
-                sym,
-                tf,
-                account_balance,
-                risk_pct,
-                leverage,
-                pivot_bars,
-                use_4h_filter,
-                min_rr,
-                htf_cache,
-            ): (sym, tf)
-            for sym, tf in tasks
+                session=session,
+                symbol=sym,
+                timeframe=timeframe,
+                pivot_left_right=pivot_left_right,
+                require_4h_align=require_4h_align,
+                min_rr=min_rr,
+                max_dist_pct=max_dist_pct,
+                margin_usd=margin_usd,
+                leverage=leverage,
+                risk_pct_balance=risk_pct_balance,
+                account_balance=account_balance,
+            ): sym
+            for sym in coins
         }
         for fut in as_completed(futures):
-            results.append(fut.result())
+            try:
+                res = fut.result()
+                if res is not None:
+                    results.append(res)
+            except Exception:
+                pass
 
-    def _rank(r: Dict[str, Any]) -> tuple:
-        st_val = r.get("status", "")
-        dist_val = r.get("dist_pct", 999.0)
-        if st_val == "ENTER NOW (IN ZONE)":
-            return (0, -r.get("score", 0), dist_val)
-        if st_val == "LIMIT ORDER READY":
-            return (1, dist_val, -r.get("score", 0))
-        if st_val == "WAIT FOR REJECTION":
-            return (2, dist_val, -r.get("score", 0))
-        if st_val == "DEEP RETRACEMENT":
-            return (3, dist_val, -r.get("score", 0))
-        if st_val.startswith("FILTERED"):
-            return (4, -r.get("rr", 0), dist_val)
-        if st_val == "NO STRUCTURE":
-            return (5, 999.0, 0)
-        return (6, 999.0, 0)
-
-    results.sort(key=_rank)
+    results.sort(
+        key=lambda x: (
+            0 if "ENTER NOW" in x.get("entry_status", "") else 1,
+            -int(x.get("score", 0)),
+            float(x.get("dist_pct", 99.0)),
+        )
+    )
     return results
