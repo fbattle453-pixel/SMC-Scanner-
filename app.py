@@ -5,12 +5,18 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from engine import DEFAULT_SMC_COINS, fmt_price, run_smc_scanner, send_telegram_smc_alert
+from engine import (
+    DEFAULT_SMC_COINS,
+    fetch_top_liquid_usdt_pairs,
+    fmt_price,
+    run_smc_scanner,
+    send_telegram_smc_alert,
+)
 
 PKT_TZ = ZoneInfo("Asia/Karachi")
 
 st.set_page_config(
-    page_title="SMC CHoCH + BOS + Fib Bot",
+    page_title="Institutional SMC Multi-TF Bot",
     page_icon="📐",
     layout="wide",
 )
@@ -40,14 +46,14 @@ st.markdown(
         margin-bottom: 2px;
     }
     .metric-val {
-        font-size: 1.15rem;
+        font-size: 1.12rem;
         color: #0f172a;
         font-weight: 800;
         font-variant-numeric: tabular-nums;
         word-break: break-all;
     }
     .metric-sub {
-        font-size: 0.76rem;
+        font-size: 0.75rem;
         font-weight: 700;
         margin-top: 2px;
     }
@@ -68,6 +74,7 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
+
 def _tf_delta(tf: str) -> timedelta:
     return {
         "15m": timedelta(minutes=15),
@@ -75,6 +82,7 @@ def _tf_delta(tf: str) -> timedelta:
         "4h": timedelta(hours=4),
         "1d": timedelta(days=1),
     }.get(tf, timedelta(hours=1))
+
 
 def _get_telegram_secrets() -> tuple[str, str]:
     token = ""
@@ -86,7 +94,9 @@ def _get_telegram_secrets() -> tuple[str, str]:
         pass
     return token, chat_id
 
-def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
+
+def build_smc_chart(item: dict) -> go.Figure:
+    timeframe = str(item.get("timeframe", "1h"))
     df: pd.DataFrame = item["df"].tail(95).copy().reset_index(drop=True)
     smc: dict = item["smc"]
     fig = go.Figure()
@@ -109,7 +119,7 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
             template="plotly_dark",
             height=480,
             xaxis_rangeslider_visible=False,
-            title=f"{item['symbol']} ({timeframe}) — No Active CHoCH + BOS + External Liquidity Setup",
+            title=f"{item['symbol']} ({timeframe}) — No Active Institutional Setup",
         )
         return fig
 
@@ -130,22 +140,24 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
     bos_lvl = float(smc["bos_level"])
     live_price = float(smc["live_price"])
     direction = smc["direction"]
+    model_name = str(smc.get("model", "SMC"))
 
-    # Fibonacci 0.618 - 0.786 Golden Pocket Band
+    # Golden Pocket / AMD Zone Band
     fig.add_hrect(
         y0=min(fib_618, fib_786),
         y1=max(fib_618, fib_786),
-        fillcolor="rgba(245, 158, 11, 0.14)",
+        fillcolor="rgba(245, 158, 11, 0.13)",
         line_width=1,
         line_dash="dot",
-        line_color="rgba(245, 158, 11, 0.7)",
-        annotation_text="Fib 0.618–0.786 Golden Pocket",
+        line_color="rgba(245, 158, 11, 0.65)",
+        annotation_text="Fib 0.618–0.786 Golden Pocket" if "BOS" in model_name else "AMD Reclaim Zone",
         annotation_position="top left",
     )
 
-    # Deep Discount / Premium FVG Box
+    # FVG / IFVG Box
     if smc.get("fvg"):
         fvg = smc["fvg"]
+        fvg_lbl = "IFVG" if "AMD" in model_name else "Deep FVG"
         fig.add_shape(
             type="rect",
             x0=t_start,
@@ -158,32 +170,59 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
         fig.add_annotation(
             x=t_last,
             y=fvg["high"],
-            text="Deep FVG",
+            text=fvg_lbl,
             showarrow=False,
             font=dict(color="#93c5fd", size=11),
             xanchor="right",
             yanchor="bottom",
         )
 
-    # CHoCH & BOS Structure Lines
+    # Order Block (OB) Box
+    if smc.get("ob"):
+        ob = smc["ob"]
+        fig.add_shape(
+            type="rect",
+            x0=t_start,
+            x1=t_future_end,
+            y0=ob["low"],
+            y1=ob["high"],
+            fillcolor="rgba(168, 85, 247, 0.15)",
+            line=dict(color="rgba(192, 132, 252, 0.7)", width=1, dash="dot"),
+        )
+
+    # Volume Profile Point of Control (PoC) Line
+    if smc.get("poc") is not None:
+        poc_val = float(smc["poc"])
+        fig.add_hline(
+            y=poc_val,
+            line_dash="dashdot",
+            line_color="#fb7185",
+            line_width=1.4,
+            annotation_text=f"Volume PoC ({fmt_price(poc_val)})",
+            annotation_position="bottom right",
+        )
+
+    # CHoCH / Range Low & BOS / Range High Lines
+    lbl_c = "CHoCH" if "BOS" in model_name else "Range Boundary"
+    lbl_b = "BOS" if "BOS" in model_name else "Range Expansion"
     fig.add_hline(
         y=choch_lvl,
         line_dash="dash",
         line_color="#a855f7",
-        line_width=1.4,
-        annotation_text=f"CHoCH ({fmt_price(choch_lvl)})",
+        line_width=1.2,
+        annotation_text=f"{lbl_c} ({fmt_price(choch_lvl)})",
         annotation_position="bottom left",
     )
     fig.add_hline(
         y=bos_lvl,
         line_dash="dash",
         line_color="#38bdf8",
-        line_width=1.4,
-        annotation_text=f"BOS ({fmt_price(bos_lvl)})",
+        line_width=1.2,
+        annotation_text=f"{lbl_b} ({fmt_price(bos_lvl)})",
         annotation_position="top left",
     )
 
-    # Large GREEN External Liquidity Reward Zone & Tight RED Risk Zone (like Screenshot 2)
+    # Large GREEN Reward Zone & Tight RED Risk Zone
     fig.add_shape(
         type="rect",
         x0=t_last,
@@ -225,7 +264,6 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
             xanchor="left",
         )
 
-    # Projected Next-Candle & Pullback-to-Target Path
     in_zone = item["status"] == "ENTER NOW (IN ZONE)"
     if in_zone:
         next_open = live_price
@@ -238,14 +276,12 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
         path_x = [t_last, t_future_1, t_future_mid, t_future_end]
         path_y = [live_price, next_close, entry, tp]
 
-    nc_high = max(next_open, next_close) * 1.0015
-    nc_low = min(next_open, next_close) * 0.9985
     fig.add_trace(
         go.Candlestick(
             x=[t_future_1],
             open=[next_open],
-            high=[nc_high],
-            low=[nc_low],
+            high=[max(next_open, next_close) * 1.0015],
+            low=[min(next_open, next_close) * 0.9985],
             close=[next_close],
             name="Projected Next Candle",
             increasing_line_color="rgba(52, 211, 153, 0.65)",
@@ -267,10 +303,10 @@ def build_smc_chart(item: dict, timeframe: str) -> go.Figure:
     fig.update_layout(
         template="plotly_dark",
         height=560,
-        margin=dict(l=12, r=145, t=65, b=20),
+        margin=dict(l=12, r=155, t=65, b=20),
         xaxis_rangeslider_visible=False,
         title=dict(
-            text=f"{item['symbol']} ({timeframe}) — {direction} | {item['status']} | 4H: {item.get('trend_4h', '-')} | R:R 1:{item['rr']}",
+            text=f"{item['symbol']} ({timeframe.upper()}) — {direction} | {model_name} | {item['status']} | R:R 1:{item['rr']}",
             y=0.97,
         ),
         legend=dict(orientation="h", yanchor="bottom", y=1.01, xanchor="left", x=0),
@@ -289,10 +325,16 @@ def _render_metric_box(col, label: str, value: str, sub: str = "", sub_color: st
         unsafe_allow_html=True,
     )
 
+
+@st.cache_data(ttl=900, show_spinner=False)
+def _load_market_coins(limit: int) -> list[str]:
+    return fetch_top_liquid_usdt_pairs(limit=limit)
+
+
 def main() -> None:
     now_pkt = datetime.now(PKT_TZ).strftime("%I:%M:%S %p PKT")
-    st.title("📐 SMC Trading Bot — CHoCH + BOS + Fib & External Liquidity Targets")
-    st.caption(f"Auto-Scanning Institutional Swing-Target Scanner • Updated {now_pkt}")
+    st.title("📐 Institutional SMC Multi-TF Bot — BOS + Inducement + PoC & AMD/IFVG")
+    st.caption(f"Scanning Top Liquid USDT Perpetuals Across 15m, 1H & 4H • Updated {now_pkt}")
 
     secret_token, secret_chat_id = _get_telegram_secrets()
 
@@ -310,18 +352,31 @@ def main() -> None:
             value=60,
         )
 
-        timeframe = st.selectbox(
-            "Chart Timeframe",
-            options=["15m", "1h", "4h"],
-            index=1,
-            help="1H and 4H produce clean CHoCH + BOS + External Liquidity structures.",
+        universe_choice = st.selectbox(
+            "Market Universe (Auto-Sorted by 24h Volume)",
+            options=[
+                "Top 120 Liquid USDT Pairs (Wide Market)",
+                "Top 80 Liquid USDT Pairs (Balanced)",
+                "Top 30 Major Pairs (Fast)",
+                "Custom Symbol List",
+            ],
+            index=0,
+            help="Scanning 120 liquid pairs finds coins already sitting inside entry zones right now.",
         )
+
+        selected_tfs = st.multiselect(
+            "Timeframes to Scan Simultaneously",
+            options=["15m", "1h", "4h"],
+            default=["15m", "1h", "4h"],
+            help="Scans all selected timeframes in parallel so you never miss an active entry zone.",
+        )
+        if not selected_tfs:
+            selected_tfs = ["15m", "1h", "4h"]
 
         pivot_mode = st.selectbox(
             "Pivot Sensitivity (Swing Detection)",
             options=["2 (Fast / Intraday)", "3 (Strict / Swing)"],
             index=0,
-            help="2-bar pivots catch fresher intraday structures; 3-bar pivots filter out minor noise.",
         )
         pivot_bars = 2 if pivot_mode.startswith("2") else 3
 
@@ -337,15 +392,14 @@ def main() -> None:
             max_value=5.0,
             value=2.0,
             step=0.1,
-            help="Targets External Swing Liquidity (4H / LTF Major Highs & Lows) for high R:R.",
         )
         max_entry_dist = st.slider(
             "Max Distance to Entry (%)",
             min_value=0.5,
-            max_value=10.0,
+            max_value=8.0,
             value=2.0,
             step=0.5,
-            help="Only show setups already inside the Golden Pocket or within X% of entry.",
+            help="Only show setups already inside the entry zone or within X% of entry.",
         )
         only_top_one = st.checkbox(
             "Focus on #1 Near-Entry Signal Only",
@@ -374,7 +428,7 @@ def main() -> None:
             value=10,
         )
 
-        st.subheader("📲 Telegram Golden Pocket Alerts")
+        st.subheader("📲 Telegram Entry Alerts")
         enable_tg = st.checkbox("Auto-send Telegram Alerts", value=bool(secret_token and secret_chat_id))
         tg_scope = st.radio(
             "Alert Trigger",
@@ -387,51 +441,60 @@ def main() -> None:
         if st.button("🔔 Send Test Telegram Alert", use_container_width=True):
             sample = {
                 "symbol": "BTCUSDT",
+                "timeframe": "1h",
+                "model": "BOS + Fib + FVG/OB",
                 "side": "LONG",
                 "status": "ENTER NOW (IN ZONE)",
                 "trend_4h": "BULLISH",
-                "score": 94,
-                "dist_pct": 0.15,
-                "entry_timing": "Test alert from External-Liquidity SMC Bot.",
+                "score": 95,
+                "dist_pct": 0.12,
+                "entry_timing": "Test alert from Institutional Multi-TF SMC Bot.",
                 "live_price": 95000.0,
-                "entry": 94850.0,
-                "sl": 94200.0,
-                "tp": 97600.0,
+                "entry": 94880.0,
+                "sl": 94250.0,
+                "tp": 97800.0,
                 "tp_label": "4H External Liquidity High",
-                "rr": 4.23,
-                "margin_usd": 145.92,
+                "rr": 4.63,
+                "margin_usd": 150.60,
                 "leverage": leverage,
                 "risk_usd": 10.0,
-                "reward_usd": 42.31,
+                "reward_usd": 46.35,
             }
-            if send_telegram_smc_alert(tg_token, tg_chat_id, sample, timeframe):
+            if send_telegram_smc_alert(tg_token, tg_chat_id, sample, "1h"):
                 st.success("Telegram test alert sent!")
             else:
                 st.error("Failed to send. Check Bot Token and Chat ID.")
 
-        st.subheader("🪙 Top 30 Liquid Pairs")
-        custom_coins_raw = st.text_area(
-            "Symbols (comma-separated)",
-            value=", ".join(DEFAULT_SMC_COINS),
-            height=120,
-        )
-        coins = [c.strip().upper() for c in custom_coins_raw.split(",") if c.strip()]
-        if not coins:
+        if universe_choice.startswith("Top 120"):
+            coins = _load_market_coins(120)
+            st.caption(f"Loaded **{len(coins)}** highest-volume USDT perpetual pairs.")
+        elif universe_choice.startswith("Top 80"):
+            coins = _load_market_coins(80)
+            st.caption(f"Loaded **{len(coins)}** highest-volume USDT perpetual pairs.")
+        elif universe_choice.startswith("Top 30"):
             coins = DEFAULT_SMC_COINS
+        else:
+            custom_coins_raw = st.text_area(
+                "Custom Symbols (comma-separated)",
+                value=", ".join(DEFAULT_SMC_COINS),
+                height=110,
+            )
+            coins = [c.strip().upper() for c in custom_coins_raw.split(",") if c.strip()] or DEFAULT_SMC_COINS
 
-        show_all = st.checkbox("Show all / filtered coins in table", value=False)
-        scan_clicked = st.button("🔍 Scan SMC Structures", type="primary", use_container_width=True)
+        show_all = st.checkbox("Show all / filtered scans in table", value=False)
+        scan_clicked = st.button("🔍 Scan Market Now", type="primary", use_container_width=True)
 
-    scan_sig = (timeframe, pivot_bars, use_4h_filter, min_rr, tuple(coins))
+    scan_sig = (tuple(selected_tfs), pivot_bars, use_4h_filter, min_rr, tuple(coins))
     auto_triggered = st.session_state.pop("auto_rescan_now", False)
 
     if "smc_results" not in st.session_state or st.session_state.get("smc_sig") != scan_sig or scan_clicked or auto_triggered:
         with st.spinner(
-            f"Scanning {len(coins)} pairs on {timeframe} (4H Filter={'ON' if use_4h_filter else 'OFF'}, Min R:R=1:{min_rr})..."
+            f"Scanning {len(coins)} liquid pairs across {', '.join(t.upper() for t in selected_tfs)} "
+            f"(Models: BOS+IDM+FVG/OB/PoC & AMD+IFVG+PoC)..."
         ):
             st.session_state["smc_results"] = run_smc_scanner(
                 coins=coins,
-                timeframe=timeframe,
+                timeframes=selected_tfs,
                 account_balance=float(account_balance),
                 risk_pct=float(risk_pct),
                 leverage=int(leverage),
@@ -440,10 +503,8 @@ def main() -> None:
                 min_rr=float(min_rr),
             )
             st.session_state["smc_sig"] = scan_sig
-            st.session_state["smc_tf"] = timeframe
 
     results = st.session_state.get("smc_results", [])
-    active_tf = st.session_state.get("smc_tf", timeframe)
 
     all_valid = [r for r in results if r.get("smc") and r["smc"].get("valid")]
     valid_setups = [
@@ -472,20 +533,26 @@ def main() -> None:
         newly_sent = []
         for item in display_setups:
             if item.get("status") in allowed_statuses:
-                alert_key = f"{item['symbol']}_{active_tf}_{item['side']}_{item['status']}_{round(item['entry'], 6)}"
+                tf_item = str(item.get("timeframe", "1h"))
+                alert_key = f"{item['symbol']}_{tf_item}_{item['side']}_{item['status']}_{round(item['entry'], 6)}"
                 if alert_key not in sent_keys:
-                    if send_telegram_smc_alert(tg_token, tg_chat_id, item, active_tf):
+                    if send_telegram_smc_alert(tg_token, tg_chat_id, item, tf_item):
                         sent_keys.add(alert_key)
-                        newly_sent.append(item["symbol"])
+                        newly_sent.append(f"{item['symbol']} ({tf_item.upper()})")
         if newly_sent:
             st.toast(f"📲 Telegram alert sent for: {', '.join(newly_sent)}")
 
     # ---------------- TOP SUMMARY METRICS ----------------
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Pairs Scanned", len(results))
+    m1.metric("Charts Scanned", len(results))
     m2.metric(f"Near Entry (<= {max_entry_dist}%)", len(valid_setups))
     m3.metric("Enter Now (In Zone)", in_zone_count)
-    m4.metric("Top Pick Distance", f"{display_setups[0]['dist_pct']:.2f}%" if display_setups else "-")
+    m4.metric(
+        "Top Pick",
+        f"{display_setups[0]['symbol']} ({display_setups[0]['timeframe'].upper()} • {display_setups[0]['dist_pct']:.2f}%)"
+        if display_setups
+        else "-",
+    )
     st.divider()
 
     if not display_setups:
@@ -494,19 +561,19 @@ def main() -> None:
             all_valid.sort(key=lambda r: r.get("dist_pct", 999.0))
             nearest = all_valid[0]
             closest_msg = (
-                f" Closest qualified setup right now is **{nearest['symbol']} ({nearest['side']})** "
+                f" Closest qualified setup right now is **{nearest['symbol']} ({nearest['timeframe'].upper()} • {nearest['side']})** "
                 f"at **{nearest.get('dist_pct', 0):.2f}%** from entry — slide **Max Distance to Entry (%)** "
                 f"up to **{nearest.get('dist_pct', 0) + 0.5:.1f}%** to view it."
             )
         st.info(
-            f"No CHoCH + BOS + External Liquidity setups are within **{max_entry_dist}%** of entry on **{active_tf}** "
+            f"No institutional SMC setups are within **{max_entry_dist}%** of entry across **{', '.join(t.upper() for t in selected_tfs)}** "
             f"(4H Trend Filter: **{'ON' if use_4h_filter else 'OFF'}**, Min R:R: **1:{min_rr}**).{closest_msg}"
         )
     else:
         header_title = (
-            "🏆 #1 Near-Entry Qualified Signal (External Liquidity Swing Target)"
+            "🏆 #1 Near-Entry Qualified Institutional Signal"
             if only_top_one
-            else "🎯 Near-Entry Qualified SMC Trade Plans (External Liquidity)"
+            else "🎯 Near-Entry Qualified Institutional SMC Plans"
         )
         st.subheader(header_title)
 
@@ -522,13 +589,16 @@ def main() -> None:
             side_emoji = "🟢 LONG" if item.get("side") == "LONG" else "🔴 SHORT"
             trend_4h = item.get("trend_4h", "-")
             tp_label = item.get("tp_label", "External Liquidity")
+            tf_badge = str(item.get("timeframe", "1h")).upper()
+            model_badge = str(item.get("model", "SMC"))
 
             st.markdown(
                 f"""
                 <div class="smc-card" style="color:#ffffff;">
                     <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px;">
                         <span style="font-size:1.15rem; font-weight:800; color:#ffffff;">
-                            {item.get('symbol')} &nbsp;|&nbsp; {side_emoji}
+                            {item.get('symbol')} ({tf_badge}) &nbsp;|&nbsp; {side_emoji} &nbsp;|&nbsp;
+                            <span style="color:#38bdf8; font-size:0.98rem;">{model_badge}</span>
                         </span>
                         <span style="color:#ffffff;">
                             <span class="{badge_cls}">{status}</span>
@@ -548,50 +618,54 @@ def main() -> None:
 
             c1, c2, c3, c4, c5, c6 = st.columns(6)
             _render_metric_box(c1, "Live Price", fmt_price(item["live_price"]), f"{item.get('dist_pct', 0):.2f}% from entry")
-            _render_metric_box(c2, "Entry Price", fmt_price(item["entry"]), "0.618–0.786 Zone", "#0369a1")
-            _render_metric_box(c3, "Stop Loss (SL)", fmt_price(item["sl"]), "Tight 0.786 / OB SL", "#dc2626")
+            _render_metric_box(c2, "Entry Price", fmt_price(item["entry"]), model_badge, "#0369a1")
+            _render_metric_box(c3, "Stop Loss (SL)", fmt_price(item["sl"]), "Tight Structural SL", "#dc2626")
             _render_metric_box(c4, f"TP ({tp_label})", fmt_price(item["tp"]), f"R:R 1:{item['rr']}", "#059669")
             _render_metric_box(c5, "Isolated Margin", f"${item['margin_usd']:.2f}", f"{item['leverage']}x Leverage")
             _render_metric_box(c6, "Est. Profit / Risk", f"+${item['reward_usd']:.2f}", f"-${item['risk_usd']:.2f} max risk", "#059669")
 
         st.divider()
 
-        # ---------------- INTERACTIVE CHART WITH LARGE GREEN EXTERNAL LIQUIDITY ZONE ----------------
-        st.subheader("📊 SMC Structure, Golden Pocket & External Liquidity Target Chart")
+        # ---------------- INTERACTIVE CHART ----------------
+        st.subheader("📊 Institutional SMC Chart (Inducement + FVG/OB + Volume PoC + External Liquidity TP)")
         if len(display_setups) > 1:
-            chart_symbols = [r["symbol"] for r in display_setups]
-            selected_sym = st.selectbox("Select Setup to Visualize", options=chart_symbols, index=0)
-            chosen_item = next(r for r in display_setups if r["symbol"] == selected_sym)
+            chart_labels = [f"{r['symbol']} ({r['timeframe'].upper()} • {r['model']})" for r in display_setups]
+            selected_lbl = st.selectbox("Select Setup to Visualize", options=chart_labels, index=0)
+            chosen_item = display_setups[chart_labels.index(selected_lbl)]
         else:
             chosen_item = display_setups[0]
 
-        fig = build_smc_chart(chosen_item, active_tf)
+        fig = build_smc_chart(chosen_item)
         st.plotly_chart(fig, use_container_width=True)
 
-        with st.expander("📐 Exact Fibonacci, Tight SL & External Liquidity Target Levels"):
+        with st.expander("📐 Exact Structural Levels, Volume PoC & External Liquidity Target"):
             smc = chosen_item["smc"]
-            lvl_df = pd.DataFrame(
-                [
-                    {"Level": "CHoCH (Change of Character)", "Price": fmt_price(smc["choch_level"])},
-                    {"Level": "BOS (Break of Structure)", "Price": fmt_price(smc["bos_level"])},
-                    {"Level": "Fib 0.500 Equilibrium", "Price": fmt_price(smc["fib_500"])},
-                    {"Level": "Fib 0.618 Golden Pocket Top", "Price": fmt_price(smc["fib_618"])},
-                    {"Level": "Fib 0.705 OTE Midpoint", "Price": fmt_price(smc["fib_705"])},
-                    {"Level": "Fib 0.786 Deep Discount", "Price": fmt_price(smc["fib_786"])},
-                    {"Level": "Calculated Entry Price", "Price": fmt_price(chosen_item["entry"])},
-                    {"Level": "Tight Structural Stop Loss (SL)", "Price": fmt_price(chosen_item["sl"])},
-                    {"Level": f"External Liquidity TP ({chosen_item.get('tp_label', 'Target')})", "Price": fmt_price(chosen_item["tp"])},
-                ]
-            )
-            st.table(lvl_df)
+            rows_lvl = [
+                {"Level": "Strategy Model", "Price": str(chosen_item.get("model", "-"))},
+                {"Level": "Confluences Detected", "Price": str(chosen_item.get("fvg_status", "-"))},
+                {"Level": "CHoCH / Range Boundary", "Price": fmt_price(smc["choch_level"])},
+                {"Level": "BOS / Range Expansion", "Price": fmt_price(smc["bos_level"])},
+                {"Level": "Fib 0.618 Golden Pocket Top", "Price": fmt_price(smc["fib_618"])},
+                {"Level": "Fib 0.786 Deep Discount", "Price": fmt_price(smc["fib_786"])},
+            ]
+            if smc.get("poc") is not None:
+                rows_lvl.append({"Level": "Volume Profile Point of Control (PoC)", "Price": fmt_price(smc["poc"])})
+            rows_lvl.extend([
+                {"Level": "Calculated Entry Price", "Price": fmt_price(chosen_item["entry"])},
+                {"Level": "Tight Structural Stop Loss (SL)", "Price": fmt_price(chosen_item["sl"])},
+                {"Level": f"External Liquidity TP ({chosen_item.get('tp_label', 'Target')})", "Price": fmt_price(chosen_item["tp"])},
+            ])
+            st.table(pd.DataFrame(rows_lvl))
 
     # ---------------- FULL SCANNER SUMMARY TABLE ----------------
-    st.subheader("📋 Full Watchlist Scan Overview")
+    st.subheader("📋 Full Multi-TF Market Scan Overview")
     table_rows = results if show_all else (all_valid if all_valid else results)
     df_table = pd.DataFrame(
         [
             {
                 "Symbol": r.get("symbol", "-"),
+                "TF": str(r.get("timeframe", "-")).upper(),
+                "Model": r.get("model", "-"),
                 "Status": r.get("status", "-"),
                 "Dist (%)": f"{r['dist_pct']:.2f}%" if r.get("dist_pct", 999.0) < 900 else "-",
                 "Side": r.get("side", "-"),
@@ -603,7 +677,7 @@ def main() -> None:
                 "Target Source": r.get("tp_label", "-"),
                 "R:R": f"1:{r['rr']}" if r.get("rr") else "-",
                 "Margin ($)": f"${r['margin_usd']:.2f}" if r.get("margin_usd") else "-",
-                "Zone Type": r.get("fvg_status", "-"),
+                "Confluences": r.get("fvg_status", "-"),
                 "Score": r.get("score", 0),
             }
             for r in table_rows
@@ -614,18 +688,20 @@ def main() -> None:
     # ---------------- AUTO-SCAN UNTIL SIGNAL FOUND ----------------
     if auto_scan:
         if display_setups:
+            top = display_setups[0]
             st.success(
-                f"✅ **Signal Found ({display_setups[0]['symbol']} — {display_setups[0]['status']})!** "
-                "Auto-scan paused so you can review and execute your trade. Click **🔍 Scan SMC Structures** anytime to resume."
+                f"✅ **Signal Found ({top['symbol']} {top['timeframe'].upper()} — {top['model']} — {top['status']})!** "
+                "Auto-scan paused so you can review and execute your trade. Click **🔍 Scan Market Now** anytime to resume."
             )
         else:
             st.warning(
                 f"⏳ **Auto-Scanning Active:** No near-entry signal within **{max_entry_dist}%** yet. "
-                f"Automatically re-scanning all {len(coins)} pairs in **{scan_interval} seconds**..."
+                f"Automatically re-scanning {len(coins)} pairs across {', '.join(t.upper() for t in selected_tfs)} in **{scan_interval} seconds**..."
             )
             time.sleep(int(scan_interval))
             st.session_state["auto_rescan_now"] = True
             st.rerun()
+
 
 if __name__ == "__main__":
     main()
