@@ -194,16 +194,16 @@ with st.sidebar:
     margin_usd = st.number_input("Target Margin ($)", min_value=5.0, max_value=50000.0, value=20.0, step=5.0)
     leverage = st.slider("Leverage (x)", min_value=2, max_value=25, value=10, step=1)
 
-    st.divider()
+        st.divider()
     st.subheader("⏱️ Auto-Scan & Alerts")
-        auto_refresh = st.toggle("Live Auto-Scan", value=st.session_state.is_scanning_active)
+    auto_refresh = st.toggle("Live Auto-Scan", value=st.session_state.is_scanning_active)
     if auto_refresh != st.session_state.is_scanning_active:
         st.session_state.is_scanning_active = auto_refresh
         st.rerun()
-
     enable_tg = st.toggle("Send Telegram Alerts", value=True)
     alert_only_enter_now = st.toggle("Telegram Only on 'ENTER NOW'", value=False)
     enable_sound = st.toggle("Play Sound on New Setup", value=True)
+
 
     if st.button("📨 Send Test Telegram Alert", width="stretch"):
         ok, msg = send_telegram_message(
