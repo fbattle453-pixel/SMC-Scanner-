@@ -63,6 +63,8 @@ if "force_rescan" not in st.session_state:
     st.session_state.force_rescan = False
 if "market_coins_cache" not in st.session_state:
     st.session_state.market_coins_cache = []
+if "is_scanning_active" not in st.session_state:
+    st.session_state.is_scanning_active = True
 
 # ==============================================================================
 # TELEGRAM & SOUND ALERT HELPERS
@@ -194,7 +196,7 @@ with st.sidebar:
 
     st.divider()
     st.subheader("⏱️ Auto-Scan & Alerts")
-    auto_refresh = st.toggle("Live Auto-Scan", value=True)
+    auto_refresh = st.toggle("Live Auto-Scan", key="is_scanning_active")
     enable_tg = st.toggle("Send Telegram Alerts", value=True)
     alert_only_enter_now = st.toggle("Telegram Only on 'ENTER NOW'", value=False)
     enable_sound = st.toggle("Play Sound on New Setup", value=True)
@@ -285,7 +287,7 @@ def trigger_smc_scan(status_box=None):
             play_chime()
 
 # ==============================================================================
-# HEADER & AUTO-SCAN TIMER
+# HEADER, START/STOP BUTTONS & AUTO-SCAN TIMER
 # ==============================================================================
 pkt_now = get_pkt_now()
 st.title("🏦 SMC Institutional Liquidity & Golden Pocket Scanner")
@@ -294,13 +296,28 @@ st.caption(
     f"Filter: **{dir_choice}** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
 )
 
-col_btn, col_summary, col_status = st.columns([1.2, 2.3, 2.5])
+col_btn, col_stop, col_summary, col_status = st.columns([1.15, 1.15, 2.1, 2.4])
 with col_btn:
     scan_clicked = st.button("🔍 Scan SMC Now", type="primary", width="stretch")
+with col_stop:
+    if st.session_state.is_scanning_active:
+        if st.button("⏹️ Stop Scan", width="stretch"):
+            st.session_state.is_scanning_active = False
+            st.session_state.force_rescan = False
+            st.rerun()
+    else:
+        if st.button("▶️ Resume Scan", width="stretch"):
+            st.session_state.is_scanning_active = True
+            st.session_state.next_scan_dt = get_pkt_now() + timedelta(seconds=SCAN_INTERVAL_SEC)
+            st.rerun()
 with col_status:
     status_placeholder = st.empty()
 
-if scan_clicked or st.session_state.force_rescan or (not st.session_state.smc_results and selected_coins):
+if (
+    scan_clicked
+    or st.session_state.force_rescan
+    or (not st.session_state.smc_results and selected_coins and st.session_state.is_scanning_active)
+):
     st.session_state.force_rescan = False
     trigger_smc_scan(status_placeholder)
 
@@ -309,10 +326,10 @@ enter_now_cnt = sum(1 for x in res_list if "ENTER NOW" in x.get("entry_status", 
 with col_summary:
     st.info(f"**Active Setups:** {len(res_list)} Found ({enter_now_cnt} Ready Now)")
 
-@st.fragment(run_every=1 if auto_refresh else None)
+@st.fragment(run_every=1 if st.session_state.is_scanning_active else None)
 def render_smc_timer():
-    if not auto_refresh:
-        st.warning(f"⏸️ **AUTO-SCAN PAUSED** | Last Scan: `{st.session_state.last_scan_time}`")
+    if not st.session_state.is_scanning_active:
+        st.warning(f"⏸️ **AUTO-SCAN STOPPED** | Last Scan: `{st.session_state.last_scan_time}`")
         return
 
     now_tick = get_pkt_now()
@@ -328,7 +345,6 @@ def render_smc_timer():
 
 render_smc_timer()
 st.divider()
-
 # ==============================================================================
 # INTERACTIVE SMC CANDLESTICK CHART BUILDER
 # ==============================================================================
@@ -541,4 +557,3 @@ else:
         for x in res_list
     ]
     st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
-
