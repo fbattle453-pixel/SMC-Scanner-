@@ -10,15 +10,15 @@ from engine import (
     DEFAULT_COINS,
     fetch_all_market_coins,
     fmt_price,
-    run_smc_scanner,
+    run_multi_mode_top3_scanner,
 )
 
 # ==============================================================================
 # PAGE CONFIG & COMPACT METRIC STYLING (SHOWS ALL DIGITS WITHOUT TRUNCATION)
 # ==============================================================================
 st.set_page_config(
-    page_title="SMC Institutional Liquidity Scanner",
-    page_icon="🏦",
+    page_title="SMC Top-3 Sniper Scanner",
+    page_icon="🎯",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -124,13 +124,13 @@ def play_chime():
     )
 
 # ==============================================================================
-# SIDEBAR CONTROLS (SCALP / LONG-TERM MODE + FULL MARKET SCOPE)
+# SIDEBAR CONTROLS (SINGLE-MODE TICK + TOP-3 SNIPER QUALIFICATION)
 # ==============================================================================
 with st.sidebar:
-    st.header("🏦 SMC Scanner Settings")
+    st.header("🎯 Top-3 Sniper Settings")
 
     trade_style = st.radio(
-        "Trading Style Mode",
+        "Select Trading Style Mode",
         options=[
             "⚡ Scalp Trading (15m)",
             "📊 Intraday SMC (1h)",
@@ -140,20 +140,23 @@ with st.sidebar:
     )
 
     if "Scalp" in trade_style:
-        default_tf_idx, default_pivot, default_dist, default_rr = 1, 2, 1.5, 2.0
+        timeframe = "15m"
+        default_rr, default_dist = 2.0, 1.25
     elif "Swing" in trade_style:
-        default_tf_idx, default_pivot, default_dist, default_rr = 2, 3, 3.0, 2.5
+        timeframe = "4h"
+        default_rr, default_dist = 2.5, 2.0
     else:
-        default_tf_idx, default_pivot, default_dist, default_rr = 0, 2, 2.0, 2.0
+        timeframe = "1h"
+        default_rr, default_dist = 2.25, 1.5
 
-    timeframe = st.selectbox("Execution Timeframe", options=["1h", "15m", "4h"], index=default_tf_idx)
+    top_n_signals = st.slider("Top Signals to Keep", min_value=1, max_value=5, value=3)
+    min_confluence_score = st.slider("Min Perfection Score (0–100)", min_value=65, max_value=95, value=78, step=2)
     dir_choice = st.selectbox("Trade Direction Filter", options=["ALL (Long & Short)", "LONG Only", "SHORT Only"], index=0)
     direction_filter = "LONG" if "LONG Only" in dir_choice else ("SHORT" if "SHORT Only" in dir_choice else "ALL")
 
-    pivot_lr = st.slider("Fractal Pivot Sensitivity", min_value=2, max_value=5, value=default_pivot)
     require_4h = st.toggle("Require 4H HTF Bias Alignment", value=True)
-    min_rr = st.slider("Minimum R:R Ratio", min_value=1.5, max_value=4.0, value=default_rr, step=0.25)
-    max_dist_pct = st.slider("Max Distance from Entry Zone (%)", min_value=0.5, max_value=5.0, value=default_dist, step=0.25)
+    min_rr = st.slider("Minimum R:R Ratio", min_value=1.75, max_value=4.0, value=default_rr, step=0.25)
+    max_dist_pct = st.slider("Max Distance from Entry Zone (%)", min_value=0.5, max_value=3.0, value=default_dist, step=0.25)
 
     st.divider()
     st.subheader("🌐 Market Coverage")
@@ -182,7 +185,7 @@ with st.sidebar:
             selected_coins = full_list[:200]
         else:
             selected_coins = full_list
-        st.caption(f"Scanning **{len(selected_coins)}** live USDT pairs across the market.")
+        st.caption(f"Scanning **{len(selected_coins)}** live USDT pairs on **{trade_style}**.")
         if st.button("🔄 Refresh Market Pair List", width="stretch"):
             st.session_state.market_coins_cache = fetch_all_market_coins(limit=0)
             st.rerun()
@@ -200,22 +203,31 @@ with st.sidebar:
     if auto_refresh != st.session_state.is_scanning_active:
         st.session_state.is_scanning_active = auto_refresh
         st.rerun()
-    enable_tg = st.toggle("Send Telegram Alerts", value=True)
+    enable_tg = st.toggle("Send Telegram Alerts (Top 3 Only)", value=True)
     alert_only_enter_now = st.toggle("Telegram Only on 'ENTER NOW'", value=False)
-    enable_sound = st.toggle("Play Sound on New Setup", value=True)
+    enable_sound = st.toggle("Play Sound on New Top-3 Setup", value=True)
 
     if st.button("📨 Send Test Telegram Alert", width="stretch"):
         ok, msg = send_telegram_message(
-            f"✅ <b>SMC Liquidity Scanner Connected!</b>\n"
-            f"Mode: {trade_style} | Scope: {len(selected_coins)} pairs\n"
+            f"✅ <b>SMC Top-3 Sniper Connected!</b>\n"
+            f"Mode: {trade_style} | Min Score: {min_confluence_score}/100\n"
             f"Time: {get_pkt_now().strftime('%I:%M:%S %p PKT')}"
         )
         if ok:
             st.success("Test alert sent!")
         else:
             st.error(msg)
+
+# ==============================================================================
+# SINGLE-MODE TOP-3 SNIPER EXECUTION & TELEGRAM DISPATCH
 # ==============================================================================
 SCAN_INTERVAL_SEC = 120 if len(selected_coins) > 120 else 60
+
+if "last_active_mode" not in st.session_state:
+    st.session_state.last_active_mode = trade_style
+elif st.session_state.last_active_mode != trade_style:
+    st.session_state.last_active_mode = trade_style
+    st.session_state.force_rescan = True
 
 def trigger_smc_scan(status_box=None):
     if not selected_coins:
@@ -224,23 +236,25 @@ def trigger_smc_scan(status_box=None):
 
     if status_box is not None:
         status_box.warning(
-            f"🔄 **SCANNING {len(selected_coins)} MARKET COINS ({timeframe.upper()})...** "
-            "Analyzing BOS, Golden Pocket, FVG, OB, Vol PoC & Liquidity Sweeps..."
+            f"🎯 **SCANNING {len(selected_coins)} COINS FOR TOP {top_n_signals} {trade_style.upper()} SETUPS...** "
+            f"Filtering for Score ≥ {min_confluence_score}/100 & High Velocity..."
         )
 
-    results = run_smc_scanner(
+    grouped = run_multi_mode_top3_scanner(
         coins=selected_coins,
-        timeframe=timeframe,
-        pivot_left_right=pivot_lr,
+        modes=[timeframe],
         require_4h_align=require_4h,
         min_rr=min_rr,
         max_dist_pct=max_dist_pct,
+        min_score=min_confluence_score,
+        top_n=top_n_signals,
         margin_usd=margin_usd,
         leverage=leverage,
         risk_pct_balance=risk_pct,
         account_balance=account_balance,
         direction_filter=direction_filter,
     )
+    results = grouped.get(timeframe, [])
 
     now_pkt = get_pkt_now()
     st.session_state.smc_results = results
@@ -253,7 +267,7 @@ def trigger_smc_scan(status_box=None):
     if results:
         new_alert = False
         bucket = now_pkt.strftime("%Y%m%d_%H")
-        for item in results:
+        for rank_idx, item in enumerate(results, start=1):
             is_enter_now = "ENTER NOW" in item["entry_status"]
             if alert_only_enter_now and not is_enter_now:
                 continue
@@ -266,7 +280,7 @@ def trigger_smc_scan(status_box=None):
                 if enable_tg:
                     side_icon = "🟢 LONG" if item["direction"] == "LONG" else "🔴 SHORT"
                     tg_msg = (
-                        f"🏦 <b>SMC LIQUIDITY SETUP ({item['timeframe']})</b>\n"
+                        f"🎯 <b>TOP #{rank_idx} {trade_style.upper()} SNIPER</b>\n"
                         f"<b>Pair:</b> {item['symbol']} | {side_icon}\n"
                         f"<b>Status:</b> {item['entry_status']}\n"
                         f"<b>Confluences:</b> {item['confluences']} (Score: <b>{item['score']}/100</b>)\n"
@@ -291,9 +305,9 @@ def trigger_smc_scan(status_box=None):
 # HEADER, START/STOP BUTTONS & AUTO-SCAN TIMER
 # ==============================================================================
 pkt_now = get_pkt_now()
-st.title("🏦 SMC Institutional Liquidity & Golden Pocket Scanner")
+st.title(f"🎯 Top-{top_n_signals} Sniper Scanner — {trade_style}")
 st.caption(
-    f"Mode: **{trade_style}** | Scope: **{len(selected_coins)} Coins** | "
+    f"Scope: **{len(selected_coins)} Coins** | Min Perfection: **{min_confluence_score}/100** | "
     f"Filter: **{dir_choice}** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
 )
 
@@ -325,7 +339,7 @@ if (
 res_list = st.session_state.smc_results
 enter_now_cnt = sum(1 for x in res_list if "ENTER NOW" in x.get("entry_status", ""))
 with col_summary:
-    st.info(f"**Active Setups:** {len(res_list)} Found ({enter_now_cnt} Ready Now)")
+    st.info(f"**Top {top_n_signals} Qualified:** {len(res_list)} Shown ({enter_now_cnt} Ready Now)")
 
 @st.fragment(run_every=1 if st.session_state.is_scanning_active else None)
 def render_smc_timer():
@@ -346,6 +360,7 @@ def render_smc_timer():
 
 render_smc_timer()
 st.divider()
+
 # ==============================================================================
 # INTERACTIVE SMC CANDLESTICK CHART BUILDER
 # ==============================================================================
@@ -487,18 +502,17 @@ def build_smc_chart(item: dict) -> go.Figure:
     return fig
 
 # ==============================================================================
-# DISPLAY SMC SETUP CARDS & SUMMARY TABLE
+# DISPLAY TOP-3 SNIPER SETUP CARDS & SUMMARY TABLE
 # ==============================================================================
 if not res_list:
     st.warning(
-        "No high-probability SMC Golden Pocket + Liquidity setups passed your filters right now. "
-        "Try widening **Max Distance from Entry Zone (%)**, changing **Trade Direction Filter** to **ALL**, "
-        "or toggling **4H HTF Bias Alignment** off in the sidebar."
+        f"No setups met the strict **{min_confluence_score}/100** perfection threshold on **{trade_style}** right now. "
+        "Lower **Min Perfection Score** slightly or widen **Max Distance from Entry Zone (%)** in the sidebar to see more candidates."
     )
 else:
-    st.subheader("🎯 High-Probability Institutional SMC Setups")
+    st.subheader(f"🏆 Top {len(res_list)} Sniper Setups — {trade_style}")
 
-    for item in res_list:
+    for rank_idx, item in enumerate(res_list, start=1):
         is_long = item["direction"] == "LONG"
         is_ready = "ENTER NOW" in item["entry_status"]
         dir_badge = "🟢 LONG" if is_long else "🔴 SHORT"
@@ -508,7 +522,7 @@ else:
             top_l, top_r = st.columns([3, 1.2])
             with top_l:
                 st.markdown(
-                    f"### {item['symbol']} ({item['timeframe']}) — {dir_badge} | "
+                    f"### #{rank_idx} {item['symbol']} ({item['timeframe']}) — {dir_badge} | "
                     f"Score: `{item['score']}/100` | 4H Bias: `{item['bias_4h']}`"
                 )
                 st.caption(f"**Confluences:** {item['confluences']} | **Target:** {item['tp_label']}")
@@ -531,14 +545,15 @@ else:
             m5.metric("R:R & Duration", f"{item['rr']}x", item["est_time"])
             m6.metric("Rec. Margin", f"${item['rec_margin']}", f"{item['leverage']}x Lev")
 
-            with st.expander(f"📊 Open Interactive SMC Chart — {item['symbol']} ({item['timeframe']})", expanded=is_ready):
+            with st.expander(f"📊 Open Interactive SMC Chart — #{rank_idx} {item['symbol']} ({item['timeframe']})", expanded=(rank_idx == 1 or is_ready)):
                 fig = build_smc_chart(item)
                 st.plotly_chart(fig, width="stretch")
 
     st.divider()
-    st.subheader("📋 All Active SMC Setups Summary")
+    st.subheader(f"📋 Top {len(res_list)} Qualified Setups Summary")
     summary_rows = [
         {
+            "Rank": f"#{idx}",
             "Pair": x["symbol"],
             "TF": x["timeframe"],
             "Side": x["direction"],
@@ -555,6 +570,7 @@ else:
             "Est. Profit": f"+${x['est_profit']}",
             "Confluences": x["confluences"],
         }
-        for x in res_list
+        for idx, x in enumerate(res_list, start=1)
     ]
     st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
+
