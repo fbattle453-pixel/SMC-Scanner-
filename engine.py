@@ -1125,3 +1125,35 @@ if "get_ny_session_phase" not in globals():
             "pkt_str": now_pkt.strftime("%I:%M %p PKT"),
             "tip": tip,
         }
+def run_multi_mode_top3_scanner(
+    coins: List[str],
+    modes: List[str],
+    require_4h_align: bool = True,
+    min_rr: float = 2.0,
+    max_dist_pct: float = 1.5,
+    min_score: int = 75,
+    top_n: int = 3,
+    margin_usd: float = 20.0,
+    leverage: int = 10,
+    risk_pct_balance: float = 2.0,
+    account_balance: float = 500.0,
+    direction_filter: str = "ALL",
+) -> Dict[str, List[Dict[str, Any]]]:
+    """Compatibility wrapper so app.py works seamlessly with either function name."""
+    grouped: Dict[str, List[Dict[str, Any]]] = {}
+    for tf in modes:
+        grouped[tf] = run_top3_sniper_scanner(
+            coins=coins,
+            mode_key=tf,
+            require_4h_align=require_4h_align,
+            min_rr=min_rr,
+            max_dist_pct=max_dist_pct,
+            min_score=min_score,
+            top_n=top_n,
+            margin_usd=margin_usd,
+            leverage=leverage,
+            risk_pct_balance=risk_pct_balance,
+            account_balance=account_balance,
+            direction_filter=direction_filter,
+        )
+    return grouped
