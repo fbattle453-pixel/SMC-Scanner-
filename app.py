@@ -10,14 +10,15 @@ from engine import (
     DEFAULT_COINS,
     fetch_all_market_coins,
     fmt_price,
-    run_multi_mode_top3_scanner,
+    get_ny_session_phase,
+    run_top3_sniper_scanner,
 )
 
 # ==============================================================================
 # PAGE CONFIG & COMPACT METRIC STYLING (SHOWS ALL DIGITS WITHOUT TRUNCATION)
 # ==============================================================================
 st.set_page_config(
-    page_title="SMC Top-3 Sniper Scanner",
+    page_title="SMC Top-3 Sniper & NY Killzone Scanner",
     page_icon="🎯",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -124,7 +125,7 @@ def play_chime():
     )
 
 # ==============================================================================
-# SIDEBAR CONTROLS (SINGLE-MODE TICK + TOP-3 SNIPER QUALIFICATION)
+# SIDEBAR CONTROLS (SINGLE-MODE TICK + NY KILLZONE + TOP-3 FILTER)
 # ==============================================================================
 with st.sidebar:
     st.header("🎯 Top-3 Sniper Settings")
@@ -132,29 +133,39 @@ with st.sidebar:
     trade_style = st.radio(
         "Select Trading Style Mode",
         options=[
+            "🗽 NY Killzone (Asia → London → NY)",
             "⚡ Scalp Trading (15m)",
             "📊 Intraday SMC (1h)",
             "🌊 Swing / Long-Term (4h)",
         ],
-        index=1,
+        index=0,
     )
 
-    if "Scalp" in trade_style:
-        timeframe = "15m"
-        default_rr, default_dist = 2.0, 1.25
+    if "NY Killzone" in trade_style:
+        mode_key = "KILLZONE"
+        default_rr, default_dist, default_score = 2.0, 1.5, 76
+    elif "Scalp" in trade_style:
+        mode_key = "15m"
+        default_rr, default_dist, default_score = 2.0, 1.25, 76
     elif "Swing" in trade_style:
-        timeframe = "4h"
-        default_rr, default_dist = 2.5, 2.0
+        mode_key = "4h"
+        default_rr, default_dist, default_score = 2.5, 2.0, 76
     else:
-        timeframe = "1h"
-        default_rr, default_dist = 2.25, 1.5
+        mode_key = "1h"
+        default_rr, default_dist, default_score = 2.25, 1.5, 76
 
     top_n_signals = st.slider("Top Signals to Keep", min_value=1, max_value=5, value=3)
-    min_confluence_score = st.slider("Min Perfection Score (0–100)", min_value=65, max_value=95, value=78, step=2)
+    min_confluence_score = st.slider("Min Perfection Score (0–100)", min_value=60, max_value=95, value=default_score, step=2)
     dir_choice = st.selectbox("Trade Direction Filter", options=["ALL (Long & Short)", "LONG Only", "SHORT Only"], index=0)
     direction_filter = "LONG" if "LONG Only" in dir_choice else ("SHORT" if "SHORT Only" in dir_choice else "ALL")
 
-    require_4h = st.toggle("Require 4H HTF Bias Alignment", value=True)
+    if mode_key == "KILLZONE":
+        enforce_ny_window = st.toggle("Strict NY Killzone Hours Only (04:30–09:00 PM PKT)", value=False)
+        require_4h = False
+    else:
+        enforce_ny_window = False
+        require_4h = st.toggle("Require 4H HTF Bias Alignment", value=True)
+
     min_rr = st.slider("Minimum R:R Ratio", min_value=1.75, max_value=4.0, value=default_rr, step=0.25)
     max_dist_pct = st.slider("Max Distance from Entry Zone (%)", min_value=0.5, max_value=3.0, value=default_dist, step=0.25)
 
@@ -237,12 +248,12 @@ def trigger_smc_scan(status_box=None):
     if status_box is not None:
         status_box.warning(
             f"🎯 **SCANNING {len(selected_coins)} COINS FOR TOP {top_n_signals} {trade_style.upper()} SETUPS...** "
-            f"Filtering for Score ≥ {min_confluence_score}/100 & High Velocity..."
+            f"Filtering for Score >= {min_confluence_score}/100 & High Velocity..."
         )
 
-    grouped = run_multi_mode_top3_scanner(
+    results = run_top3_sniper_scanner(
         coins=selected_coins,
-        modes=[timeframe],
+        mode_key=mode_key,
         require_4h_align=require_4h,
         min_rr=min_rr,
         max_dist_pct=max_dist_pct,
@@ -253,8 +264,8 @@ def trigger_smc_scan(status_box=None):
         risk_pct_balance=risk_pct,
         account_balance=account_balance,
         direction_filter=direction_filter,
+        enforce_ny_window=enforce_ny_window,
     )
-    results = grouped.get(timeframe, [])
 
     now_pkt = get_pkt_now()
     st.session_state.smc_results = results
@@ -284,7 +295,7 @@ def trigger_smc_scan(status_box=None):
                         f"<b>Pair:</b> {item['symbol']} | {side_icon}\n"
                         f"<b>Status:</b> {item['entry_status']}\n"
                         f"<b>Confluences:</b> {item['confluences']} (Score: <b>{item['score']}/100</b>)\n"
-                        f"<b>4H Bias:</b> {item['bias_4h']}\n"
+                        f"<b>Context:</b> {item['bias_4h']}\n"
                         f"━━━━━━━━━━━━━━━\n"
                         f"<b>Live Price:</b> <code>{fmt_price(item['live_price'])}</code>\n"
                         f"<b>SMC Entry:</b> <code>{fmt_price(item['entry'])}</code>\n"
@@ -302,14 +313,21 @@ def trigger_smc_scan(status_box=None):
             play_chime()
 
 # ==============================================================================
-# HEADER, START/STOP BUTTONS & AUTO-SCAN TIMER
+# HEADER, LIVE SESSION BANNER, START/STOP BUTTONS & AUTO-SCAN TIMER
 # ==============================================================================
 pkt_now = get_pkt_now()
+sess_now = get_ny_session_phase()
 st.title(f"🎯 Top-{top_n_signals} Sniper Scanner — {trade_style}")
 st.caption(
     f"Scope: **{len(selected_coins)} Coins** | Min Perfection: **{min_confluence_score}/100** | "
-    f"Filter: **{dir_choice}** | Local Time: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
+    f"Filter: **{dir_choice}** | NY Time: **{sess_now['ny_str']}** | Local: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
 )
+
+if mode_key == "KILLZONE":
+    if sess_now["is_ny_trade_window"]:
+        st.success(f"🗽 **{sess_now['phase']}** — {sess_now['tip']}")
+    else:
+        st.info(f"🕒 **{sess_now['phase']}** — {sess_now['tip']}")
 
 col_btn, col_stop, col_summary, col_status = st.columns([1.15, 1.15, 2.1, 2.4])
 with col_btn:
@@ -360,13 +378,13 @@ def render_smc_timer():
 
 render_smc_timer()
 st.divider()
-
 # ==============================================================================
-# INTERACTIVE SMC CANDLESTICK CHART BUILDER
+# INTERACTIVE SMC & SESSION KILLZONE CANDLESTICK CHART BUILDER
 # ==============================================================================
 def build_smc_chart(item: dict) -> go.Figure:
     df = item["df"]
     direction = item["direction"]
+    is_killzone = item.get("timeframe") == "15M KILLZONE"
     fig = go.Figure()
 
     # 1. Candlesticks
@@ -385,28 +403,48 @@ def build_smc_chart(item: dict) -> go.Figure:
 
     proj = item["projected"]
 
-    # 2. Golden Pocket Zone (0.618 - 0.786)
-    fig.add_hrect(
-        y0=item["zone_low"],
-        y1=item["zone_high"],
-        fillcolor="rgba(255, 215, 0, 0.16)",
-        line_width=1,
-        line_dash="dot",
-        line_color="rgba(255, 215, 0, 0.75)",
-        annotation_text="Golden Pocket (0.618–0.786)",
-        annotation_position="top left",
-        annotation_font_color="#ffd54f",
-    )
+    # 2. Session Killzone Asian High/Low OR Golden Pocket Zone
+    if is_killzone and item.get("asian_high") is not None and item.get("asian_low") is not None:
+        fig.add_hline(
+            y=item["asian_high"],
+            line_dash="dash",
+            line_color="#ffd54f",
+            line_width=1.5,
+            annotation_text=f"Asian High (BSL): {fmt_price(item['asian_high'])}",
+            annotation_position="top left",
+            annotation_font_color="#ffd54f",
+        )
+        fig.add_hline(
+            y=item["asian_low"],
+            line_dash="dash",
+            line_color="#ffd54f",
+            line_width=1.5,
+            annotation_text=f"Asian Low (SSL): {fmt_price(item['asian_low'])}",
+            annotation_position="bottom left",
+            annotation_font_color="#ffd54f",
+        )
+    else:
+        fig.add_hrect(
+            y0=item["zone_low"],
+            y1=item["zone_high"],
+            fillcolor="rgba(255, 215, 0, 0.16)",
+            line_width=1,
+            line_dash="dot",
+            line_color="rgba(255, 215, 0, 0.75)",
+            annotation_text="Golden Pocket (0.618-0.786)",
+            annotation_position="top left",
+            annotation_font_color="#ffd54f",
+        )
 
-    # 3. Fair Value Gaps (FVG)
+    # 3. Fair Value Gaps (London FVG or SMC FVG)
     for fvg in item.get("fvgs", []):
         fig.add_hrect(
             y0=fvg["low"],
             y1=fvg["high"],
-            fillcolor="rgba(41, 182, 246, 0.18)",
+            fillcolor="rgba(41, 182, 246, 0.22)",
             line_width=1,
-            line_color="rgba(41, 182, 246, 0.6)",
-            annotation_text="FVG",
+            line_color="rgba(41, 182, 246, 0.7)",
+            annotation_text="London FVG" if is_killzone else "FVG",
             annotation_position="bottom left",
             annotation_font_color="#4fc3f7",
         )
@@ -425,27 +463,28 @@ def build_smc_chart(item: dict) -> go.Figure:
             annotation_font_color="#ce93d8",
         )
 
-    # 5. Volume PoC & BOS Lines
-    if item.get("vol_poc") is not None:
-        fig.add_hline(
-            y=item["vol_poc"],
-            line_dash="dashdot",
-            line_color="#ff9800",
-            line_width=1.2,
-            annotation_text=f"Vol PoC ({fmt_price(item['vol_poc'])})",
-            annotation_position="bottom right",
-            annotation_font_color="#ffb74d",
-        )
+    # 5. Volume PoC & BOS Lines (SMC Modes)
+    if not is_killzone:
+        if item.get("vol_poc") is not None:
+            fig.add_hline(
+                y=item["vol_poc"],
+                line_dash="dashdot",
+                line_color="#ff9800",
+                line_width=1.2,
+                annotation_text=f"Vol PoC ({fmt_price(item['vol_poc'])})",
+                annotation_position="bottom right",
+                annotation_font_color="#ffb74d",
+            )
 
-    fig.add_hline(
-        y=item["bos_level"],
-        line_dash="dot",
-        line_color="#90caf9",
-        line_width=1.2,
-        annotation_text=f"BOS ({fmt_price(item['bos_level'])})",
-        annotation_position="top left",
-        annotation_font_color="#90caf9",
-    )
+        fig.add_hline(
+            y=item["bos_level"],
+            line_dash="dot",
+            line_color="#90caf9",
+            line_width=1.2,
+            annotation_text=f"BOS ({fmt_price(item['bos_level'])})",
+            annotation_position="top left",
+            annotation_font_color="#90caf9",
+        )
 
     # 6. Entry, Stop Loss & Take Profit Lines
     fig.add_hline(
@@ -482,7 +521,7 @@ def build_smc_chart(item: dict) -> go.Figure:
             x=proj["times"],
             y=proj["prices"],
             mode="lines+markers",
-            name="Projected SMC Path",
+            name="Projected Path",
             line=dict(color="#ffd740" if direction == "LONG" else "#ff80ab", width=2.4, dash="dot"),
             marker=dict(size=7, symbol="diamond"),
         )
@@ -523,7 +562,7 @@ else:
             with top_l:
                 st.markdown(
                     f"### #{rank_idx} {item['symbol']} ({item['timeframe']}) — {dir_badge} | "
-                    f"Score: `{item['score']}/100` | 4H Bias: `{item['bias_4h']}`"
+                    f"Score: `{item['score']}/100` | Context: `{item['bias_4h']}`"
                 )
                 st.caption(f"**Confluences:** {item['confluences']} | **Target:** {item['tp_label']}")
             with top_r:
@@ -545,7 +584,7 @@ else:
             m5.metric("R:R & Duration", f"{item['rr']}x", item["est_time"])
             m6.metric("Rec. Margin", f"${item['rec_margin']}", f"{item['leverage']}x Lev")
 
-            with st.expander(f"📊 Open Interactive SMC Chart — #{rank_idx} {item['symbol']} ({item['timeframe']})", expanded=(rank_idx == 1 or is_ready)):
+            with st.expander(f"📊 Open Interactive Chart — #{rank_idx} {item['symbol']} ({item['timeframe']})", expanded=(rank_idx == 1 or is_ready)):
                 fig = build_smc_chart(item)
                 st.plotly_chart(fig, width="stretch")
 
@@ -559,7 +598,7 @@ else:
             "Side": x["direction"],
             "Status": x["entry_status"],
             "Score": f"{x['score']}/100",
-            "4H Bias": x["bias_4h"],
+            "Context": x["bias_4h"],
             "Live": fmt_price(x["live_price"]),
             "Entry": fmt_price(x["entry"]),
             "Stop Loss": fmt_price(x["sl"]),
