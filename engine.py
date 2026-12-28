@@ -60,8 +60,55 @@ def make_session() -> requests.Session:
     s.mount("https://", adapter)
     s.headers.update({"User-Agent": "Mozilla/5.0 (SMC-Liquidity-Scanner)"})
     return s
+BINANCE_FUTURES_INFO_URL = "https://fapi.bin" + "https://ance.com"
+
+BINANCE_VERIFIED_FALLBACK = {
+    "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT", "ADAUSDT",
+    "AVAXUSDT", "SUIUSDT", "LINKUSDT", "LTCUSDT", "DOTUSDT", "PEPEUSDT", "SHIBUSDT",
+    "WIFUSDT", "ARBUSDT", "OPUSDT", "NEARUSDT", "APTUSDT", "INJUSDT", "RENDERUSDT",
+    "FETUSDT", "TONUSDT", "ATOMUSDT", "UNIUSDT", "FILUSDT", "TIAUSDT", "SEIUSDT",
+    "JUPUSDT", "AAVEUSDT", "TRXUSDT", "BCHUSDT", "ETCUSDT", "XLMUSDT", "HBARUSDT",
+    "VETUSDT", "ICPUSDT", "ALGOUSDT", "FTMUSDT", "SANDUSDT", "MANAUSDT", "AXSUSDT",
+    "GALAUSDT", "CHZUSDT", "FLOWUSDT", "EGLDUSDT", "THETAUSDT", "XTZUSDT", "EOSUSDT",
+    "KAVAUSDT", "RUNEUSDT", "CRVUSDT", "SNXUSDT", "COMPUSDT", "MKRUSDT", "LDOUSDT",
+    "DYDXUSDT", "GMXUSDT", "PENDLEUSDT", "STXUSDT", "IMXUSDT", "STRKUSDT", "ZKUSDT",
+    "EIGENUSDT", "ENAUSDT", "ETHFIUSDT", "ONDOUSDT", "WLDUSDT", "ARKMUSDT", "TAOUSDT",
+    "ORDIUSDT", "1000SATSUSDT", "BONKUSDT", "FLOKIUSDT", "BOMEUSDT", "MEMEUSDT",
+    "NOTUSDT", "DOGSUSDT", "HMSTRUSDT", "CATIUSDT", "NEIROUSDT", "POPCATUSDT",
+    "PNUTUSDT", "ACTUSDT", "GOATUSDT", "MOODENGUSDT", "VIRTUALUSDT", "AIXBTUSDT",
+    "FARTCOINUSDT", "TRUMPUSDT", "MELANIAUSDT", "BERAUSDT", "KAITOUSDT", "IPUSDT",
+    "REDUSDT", "SHELLUSDT", "GPSUSDT", "PARTIUSDT", "NILUSDT", "TUTUSDT", "BROCCOLI714USDT",
+    "MUBARAKUSDT", "BANANAS31USDT", "BABYUSDT", "KERNELUSDT", "WCTUSDT", "HYPERUSDT",
+    "INITUSDT", "SIGNUSDT", "STOUSDT", "SYRUPUSDT", "NXPCUSDT", "SOONUSDT", "HUMAUSDT",
+    "SOPHUSDT", "LAUSDT", "HOMEUSDT", "RESOLVUSDT", "SPKUSDT", "NEWTUSDT", "SAHARAUSDT",
+    "PIPPINUSDT", "SWARMSUSDT", "ARCUSDT", "GRIFFAINUSDT", "ZEREBROUSDT", "ALCHUSDT",
+    "VINEUSDT", "VVVUSDT", "TSTUSDT", "LAYERUSDT", "HEIUSDT", "SOLVUSDT", "BIOUSDT",
+    "COOKIEUSDT", "CGPTUSDT", "AI16ZUSDT", "PENGUUSDT", "USUALUSDT", "MOVEUSDT",
+    "MEUSDT", "VELODROMEUSDT", "ACXUSDT", "ORCAUSDT", "THEUSDT", "CHILLGUYUSDT",
+    "MORPHOUSDT", "BANUSDT", "HIPPOUSDT", "1000XUSDT", "SWELLUSDT", "DRIFTUSDT",
+    "GRASSUSDT", "SCRUSDT", "LUMIAUSDT", "BNSOLUSDT", "EURIUSDT", "1000CATUSDT",
+}
+
+def get_binance_allowed_set(session: requests.Session) -> set[str]:
+    try:
+        r = session.get(BINANCE_FUTURES_INFO_URL, timeout=6)
+        if r.status_code == 200:
+            syms = {
+                s["symbol"]
+                for s in r.json().get("symbols", [])
+                if s.get("contractType") == "PERPETUAL"
+                and s.get("quoteAsset") == "USDT"
+                and s.get("status") == "TRADING"
+            }
+            if len(syms) > 50:
+                return syms
+    except Exception:
+        pass
+    return BINANCE_VERIFIED_FALLBACK
+
 def fetch_all_market_coins(limit: int = 0) -> List[str]:
     session = make_session()
+    binance_allowed = get_binance_allowed_set(session)
     ranked: List[tuple[str, float]] = []
 
     try:
@@ -72,30 +119,14 @@ def fetch_all_market_coins(limit: int = 0) -> List[str]:
                 if not contract.endswith("_USDT"):
                     continue
                 base = contract.replace("_USDT", "").upper()
-                if base in NON_CRYPTO_BASES or any(ch.isdigit() for ch in base[:1]):
+                sym = f"{base}USDT"
+                if sym not in binance_allowed:
                     continue
                 vol_usd = float(item.get("volume_24h_settle") or item.get("volume_24h_quote") or 0.0)
                 if vol_usd >= 250_000:
-                    ranked.append((f"{base}USDT", vol_usd))
+                    ranked.append((sym, vol_usd))
     except Exception:
         pass
-
-    if not ranked:
-        try:
-            r = session.get(OKX_TICKERS_URL, params={"instType": "SWAP"}, timeout=10)
-            if r.status_code == 200:
-                for item in r.json().get("data", []):
-                    inst_id = str(item.get("instId", ""))
-                    if not inst_id.endswith("-USDT-SWAP"):
-                        continue
-                    base = inst_id.replace("-USDT-SWAP", "").upper()
-                    if base in NON_CRYPTO_BASES:
-                        continue
-                    vol_usd = float(item.get("volCcy24h") or 0.0) * float(item.get("last") or 0.0)
-                    if vol_usd >= 250_000:
-                        ranked.append((f"{base}USDT", vol_usd))
-        except Exception:
-            pass
 
     if not ranked:
         return list(DEFAULT_SMC_COINS)
