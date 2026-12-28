@@ -34,8 +34,11 @@ DEFAULT_COINS = DEFAULT_SMC_COINS
 NON_CRYPTO_BASES = {
     "AAPL", "MSFT", "NVDA", "TSLA", "AMZN", "GOOGL", "GOOG", "META", "NFLX",
     "CRWV", "COIN", "MSTR", "PLTR", "AMD", "INTC", "HOOD", "GME", "AMC",
-    "SPY", "QQQ", "IWM", "DIA", "NDX", "SPX", "XAU", "XAG", "PAXG", "XAUT",
-    "EUR", "GBP", "JPY", "AUD", "CAD", "CHF", "USOIL", "UKOIL", "WTI", "BRENT",
+    "SPY", "QQQ", "IWM", "DIA", "NDX", "SPX", "EWY", "EWZ", "EWJ", "FXI",
+    "TLT", "GLD", "SLV", "USO", "UNG", "SMH", "XLF", "XLE", "XLK", "ARKK",
+    "SAMSUNG", "HYUNDAI", "SKHYNIX", "TSM", "BABA", "NIO", "XPEV", "LI",
+    "XAU", "XAG", "PAXG", "XAUT", "EUR", "GBP", "JPY", "AUD", "CAD", "CHF",
+    "USOIL", "UKOIL", "WTI", "BRENT",
 }
 
 def fmt_price(val: float) -> str:
