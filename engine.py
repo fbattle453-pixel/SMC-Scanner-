@@ -1086,3 +1086,42 @@ def run_top3_sniper_scanner(
         )
     )
     return raw_hits[:top_n]
+# ==============================================================================
+# GUARANTEED EXPORTS FOR APP.PY (PREVENTS IMPORTERROR)
+# ==============================================================================
+if "DEFAULT_COINS" not in globals():
+    DEFAULT_COINS = [
+        "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT",
+        "ADAUSDT", "AVAXUSDT", "SUIUSDT", "LINKUSDT", "LTCUSDT", "DOTUSDT",
+        "PEPEUSDT", "SHIBUSDT", "WIFUSDT", "ARBUSDT", "OPUSDT", "NEARUSDT",
+        "APTUSDT", "INJUSDT", "RENDERUSDT", "FETUSDT", "TONUSDT", "ATOMUSDT",
+        "UNIUSDT", "FILUSDT", "TIAUSDT", "SEIUSDT", "JUPUSDT", "AAVEUSDT",
+    ]
+
+if "get_ny_session_phase" not in globals():
+    def get_ny_session_phase() -> Dict[str, Any]:
+        now_ny = datetime.now(ZoneInfo("America/New_York"))
+        now_pkt = datetime.now(ZoneInfo("Asia/Karachi"))
+        t_ny = now_ny.time()
+        if dt_time(20, 0) <= t_ny or t_ny < dt_time(1, 0):
+            phase, active = "ASIA SESSION (Mark High & Low)", False
+            tip = "Asia is forming the range (05:00 AM – 10:00 AM PKT). Wait for London sweep."
+        elif dt_time(1, 0) <= t_ny < dt_time(7, 30):
+            phase, active = "LONDON SESSION (Watch for Sweep + FVG)", False
+            tip = "London is hunting Asian High/Low liquidity (10:00 AM – 04:30 PM PKT)."
+        elif dt_time(7, 30) <= t_ny < dt_time(12, 0):
+            phase, active = "NEW YORK KILLZONE (Prime Trade Window)", True
+            tip = "Active NY Session (04:30 PM – 09:00 PM PKT). Execute London FVG retests."
+        elif dt_time(12, 0) <= t_ny < dt_time(13, 30):
+            phase, active = "NY LUNCH (Do Nothing — Chop Zone)", False
+            tip = "NY Lunch (09:00 PM – 10:30 PM PKT): Low-volume consolidation."
+        else:
+            phase, active = "NY AFTERNOON (Review Trades)", False
+            tip = "NY Afternoon (10:30 PM – 05:00 AM PKT): Review setups."
+        return {
+            "phase": phase,
+            "is_ny_trade_window": active,
+            "ny_str": now_ny.strftime("%I:%M %p EST"),
+            "pkt_str": now_pkt.strftime("%I:%M %p PKT"),
+            "tip": tip,
+        }
