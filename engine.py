@@ -39,7 +39,6 @@ NON_CRYPTO_BASES = {
 }
 
 def fmt_price(val: float) -> str:
-    """Formats crypto prices cleanly with full precision and no truncation."""
     if val is None or val == 0:
         return "-"
     av = abs(val)
@@ -58,12 +57,7 @@ def make_session() -> requests.Session:
     s.mount("https://", adapter)
     s.headers.update({"User-Agent": "Mozilla/5.0 (SMC-Liquidity-Scanner)"})
     return s
-
 def fetch_all_market_coins(limit: int = 0) -> List[str]:
-    """
-    Fetches all active crypto USDT perpetual pairs sorted by 24h volume
-    (Gate.io Futures primary, OKX Swaps fallback), excluding stocks/forex/metals.
-    """
     session = make_session()
     ranked: List[tuple[str, float]] = []
 
@@ -124,10 +118,8 @@ def _normalize_df(rows: List[Dict[str, Any]]) -> pd.DataFrame:
     return df
 
 def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", limit: int = 210) -> pd.DataFrame:
-    """Fetches OHLCV candles from Gate.io Futures -> OKX Swaps -> MEXC Spot fallback."""
     base = symbol.replace("USDT", "").upper()
 
-    # 1. Gate.io Futures
     try:
         gate_sym = f"{base}_USDT"
         r = session.get(GATE_CANDLES_URL, params={"contract": gate_sym, "interval": interval, "limit": limit}, timeout=7)
@@ -151,7 +143,6 @@ def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", l
     except Exception:
         pass
 
-    # 2. OKX Swaps
     try:
         okx_bar_map = {"15m": "15m", "1h": "1H", "4h": "4H"}
         okx_bar = okx_bar_map.get(interval, "1H")
@@ -177,7 +168,6 @@ def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", l
     except Exception:
         pass
 
-    # 3. MEXC Spot fallback
     try:
         mexc_map = {"15m": "15m", "1h": "60m", "4h": "4h"}
         mexc_int = mexc_map.get(interval, "60m")
@@ -204,7 +194,6 @@ def fetch_klines(session: requests.Session, symbol: str, interval: str = "1h", l
 
     return pd.DataFrame()
 def find_fractal_pivots(df: pd.DataFrame, left: int = 2, right: int = 2) -> List[Dict[str, Any]]:
-    """Detects alternating Swing Highs and Swing Lows using fractal lookback."""
     highs = df["high"].values
     lows = df["low"].values
     n = len(df)
@@ -232,7 +221,6 @@ def find_fractal_pivots(df: pd.DataFrame, left: int = 2, right: int = 2) -> List
     return cleaned
 
 def get_4h_context(session: requests.Session, symbol: str) -> Dict[str, Any]:
-    """Determines 4H market structure bias and external liquidity swing highs/lows."""
     df4 = fetch_klines(session, symbol, interval="4h", limit=120)
     if df4.empty or len(df4) < 30:
         return {"bias": "NEUTRAL", "ext_highs": [], "ext_lows": []}
@@ -259,7 +247,6 @@ def get_4h_context(session: requests.Session, symbol: str) -> Dict[str, Any]:
     }
 
 def compute_volume_poc(df: pd.DataFrame, start_idx: int, end_idx: int, bins: int = 24) -> Optional[float]:
-    """Calculates the high-volume Point of Control (PoC) across an impulse leg."""
     sub = df.iloc[max(0, start_idx) : min(len(df), end_idx + 1)]
     if len(sub) < 4:
         return None
@@ -289,7 +276,6 @@ def find_deep_fvgs_and_ob(
     fib_618: float,
     fib_786: float,
 ) -> tuple[List[Dict[str, float]], Optional[Dict[str, float]]]:
-    """Finds Fair Value Gaps and Order Blocks resting inside or near the Golden Pocket."""
     zone_low = min(fib_618, fib_786)
     zone_high = max(fib_618, fib_786)
     pad = (zone_high - zone_low) * 0.35
@@ -333,7 +319,6 @@ def detect_inducement_sweep(
     zone_low: float,
     zone_high: float,
 ) -> Dict[str, Any]:
-    """Detects internal inducement liquidity sweep just before or inside the entry zone."""
     sub = df.iloc[imp_start_idx : len(df) - 1]
     if len(sub) < 5:
         return {"swept": False, "sweep_price": None, "sweep_idx": None}
@@ -369,7 +354,6 @@ def pick_external_tp(
     ctx_4h: Dict[str, Any],
     min_rr: float = 2.0,
 ) -> tuple[float, str]:
-    """Selects the cleanest external liquidity target satisfying min_rr."""
     risk = abs(entry - sl)
     if risk <= 0:
         return entry, "External Liquidity"
@@ -430,7 +414,6 @@ def build_projected_path(
     tp_price: float,
     bos_level: float,
 ) -> Dict[str, Any]:
-    """Constructs a 5-step projected SMC price trajectory for chart overlay."""
     last_time = df["open_time"].iloc[-1]
     if len(df) >= 2:
         step_delta = df["open_time"].iloc[-1] - df["open_time"].iloc[-2]
@@ -451,13 +434,11 @@ def build_projected_path(
         mid_swing = min(mid_swing, entry_price - (entry_price - tp_price) * 0.45)
         retest_px = entry_price - (entry_price - mid_swing) * 0.65
 
-    return {
-        "times": [t0, t1, t2, t3, t4],
-        "prices": [live_price, entry_price, mid_swing, retest_px, tp_price],
-    }
+    proj_times = [t0, t1, t2, t3, t4]
+    proj_prices = [live_price, entry_price, mid_swing, retest_px, tp_price]
+    return {"times": proj_times, "prices": proj_prices}
 
 def get_ny_session_phase() -> Dict[str, Any]:
-    """Returns current New York & PKT session phase for the Asia -> London -> NY model."""
     now_ny = datetime.now(NY_TZ)
     now_pkt = datetime.now(PKT_TZ)
     t_ny = now_ny.time()
@@ -465,23 +446,23 @@ def get_ny_session_phase() -> Dict[str, Any]:
     if dt_time(20, 0) <= t_ny or t_ny < dt_time(1, 0):
         phase = "ASIA SESSION (Mark High & Low)"
         is_ny_trade_window = False
-        tip = "Asia is forming the range (05:00 AM – 10:00 AM PKT). Wait for London sweep."
+        tip = "Asia is forming the range (05:00 AM - 10:00 AM PKT). Wait for London sweep."
     elif dt_time(1, 0) <= t_ny < dt_time(7, 30):
         phase = "LONDON SESSION (Watch for Sweep + FVG)"
         is_ny_trade_window = False
-        tip = "London is hunting Asian High/Low liquidity (10:00 AM – 04:30 PM PKT). Prepare for NY FVG retest."
+        tip = "London is hunting Asian High/Low liquidity (10:00 AM - 04:30 PM PKT). Prepare for NY FVG retest."
     elif dt_time(7, 30) <= t_ny < dt_time(12, 0):
         phase = "NEW YORK KILLZONE (Prime Trade Window)"
         is_ny_trade_window = True
-        tip = "Active New York Session (04:30 PM – 09:00 PM PKT). Execute London FVG retests targeting opposite Asian Liquidity."
+        tip = "Active New York Session (04:30 PM - 09:00 PM PKT). Execute London FVG retests targeting opposite Asian Liquidity."
     elif dt_time(12, 0) <= t_ny < dt_time(13, 30):
-        phase = "NY LUNCH (Do Nothing — Chop Zone)"
+        phase = "NY LUNCH (Do Nothing - Chop Zone)"
         is_ny_trade_window = False
-        tip = "NY Lunch (09:00 PM – 10:30 PM PKT): Low-volume consolidation. Avoid new entries."
+        tip = "NY Lunch (09:00 PM - 10:30 PM PKT): Low-volume consolidation. Avoid new entries."
     else:
         phase = "NY AFTERNOON (Review Trades)"
         is_ny_trade_window = False
-        tip = "NY Afternoon (10:30 PM – 05:00 AM PKT): Review setups and wait for next Asia session."
+        tip = "NY Afternoon (10:30 PM - 05:00 AM PKT): Review setups and wait for next Asia session."
 
     return {
         "phase": phase,
@@ -503,13 +484,6 @@ def analyze_session_killzone_coin(
     direction_filter: str = "ALL",
     enforce_ny_window: bool = False,
 ) -> Optional[Dict[str, Any]]:
-    """
-    Implements the exact Asia -> London -> New York ICT/SMC Session Model:
-    1. Marks Asian High & Low (20:00 - 01:00 NY time).
-    2. Checks London Session (01:00 - 08:30 NY time) for a sweep of Asian High (SHORT)
-       or Asian Low (LONG) followed by displacement + Fair Value Gap (FVG).
-    3. Triggers entry on pullback into the London FVG targeting opposite Asian Liquidity.
-    """
     sess_info = get_ny_session_phase()
     if enforce_ny_window and not sess_info["is_ny_trade_window"]:
         return None
@@ -629,7 +603,7 @@ def analyze_session_killzone_coin(
         return None
 
     tp_move_pct = round((reward_dist / entry_price) * 100.0, 2)
-    est_time = "NY Killzone (1h–3h)"
+    est_time = "NY Killzone (1h-3h)"
 
     last_c = df.iloc[-1]
     in_fvg = (zone_low * 0.997) <= live_price <= (zone_high * 1.003)
@@ -640,19 +614,19 @@ def analyze_session_killzone_coin(
             entry_status = "ENTER NOW (IN LONDON FVG)"
             when_to_enter = (
                 f"NY FVG REJECTION ({abs_dist_pct}% from entry): London swept Asian High ({fmt_price(asian_high)}) "
-                f"and left an FVG. Price is rejecting {fmt_price(entry_price)} — SHORT targeting Asian Low ({fmt_price(target_liquidity)})."
+                f"and left an FVG. Price is rejecting {fmt_price(entry_price)} - SHORT targeting Asian Low ({fmt_price(target_liquidity)})."
             )
         elif in_fvg:
-            entry_status = "IN LONDON FVG — WATCH CANDLE"
+            entry_status = "IN LONDON FVG - WATCH CANDLE"
             when_to_enter = (
                 f"INSIDE LONDON FVG ({abs_dist_pct}% away): Wait for a bearish 15m close inside "
-                f"{fmt_price(zone_low)}–{fmt_price(zone_high)} before shorting to Asian Low ({fmt_price(target_liquidity)})."
+                f"{fmt_price(zone_low)}-{fmt_price(zone_high)} before shorting to Asian Low ({fmt_price(target_liquidity)})."
             )
         else:
             entry_status = f"LIMIT ORDER ({abs_dist_pct}% AWAY)"
             when_to_enter = (
                 f"PENDING NY PULLBACK ({abs_dist_pct}% away): Set Limit SHORT at {fmt_price(entry_price)} "
-                f"inside London FVG ({fmt_price(zone_low)}–{fmt_price(zone_high)}) targeting Asian Low ({fmt_price(target_liquidity)})."
+                f"inside London FVG ({fmt_price(zone_low)}-{fmt_price(zone_high)}) targeting Asian Low ({fmt_price(target_liquidity)})."
             )
     else:
         is_rej = float(last_c["close"]) > float(last_c["open"]) and float(last_c["low"]) <= zone_high * 1.002
@@ -660,19 +634,19 @@ def analyze_session_killzone_coin(
             entry_status = "ENTER NOW (IN LONDON FVG)"
             when_to_enter = (
                 f"NY FVG BOUNCE ({abs_dist_pct}% from entry): London swept Asian Low ({fmt_price(asian_low)}) "
-                f"and left an FVG. Price is bouncing off {fmt_price(entry_price)} — LONG targeting Asian High ({fmt_price(target_liquidity)})."
+                f"and left an FVG. Price is bouncing off {fmt_price(entry_price)} - LONG targeting Asian High ({fmt_price(target_liquidity)})."
             )
         elif in_fvg:
-            entry_status = "IN LONDON FVG — WATCH CANDLE"
+            entry_status = "IN LONDON FVG - WATCH CANDLE"
             when_to_enter = (
                 f"INSIDE LONDON FVG ({abs_dist_pct}% away): Wait for a bullish 15m close inside "
-                f"{fmt_price(zone_low)}–{fmt_price(zone_high)} before longing to Asian High ({fmt_price(target_liquidity)})."
+                f"{fmt_price(zone_low)}-{fmt_price(zone_high)} before longing to Asian High ({fmt_price(target_liquidity)})."
             )
         else:
             entry_status = f"LIMIT ORDER ({abs_dist_pct}% AWAY)"
             when_to_enter = (
                 f"PENDING NY PULLBACK ({abs_dist_pct}% away): Set Limit LONG at {fmt_price(entry_price)} "
-                f"inside London FVG ({fmt_price(zone_low)}–{fmt_price(zone_high)}) targeting Asian High ({fmt_price(target_liquidity)})."
+                f"inside London FVG ({fmt_price(zone_low)}-{fmt_price(zone_high)}) targeting Asian High ({fmt_price(target_liquidity)})."
             )
 
     score = 72
@@ -700,7 +674,7 @@ def analyze_session_killzone_coin(
     mid_asian = (asian_high + asian_low) / 2.0
     projected = build_projected_path(df, direction, live_price, entry_price, target_liquidity, mid_asian)
 
-    return {
+    result_dict = {
         "symbol": symbol,
         "timeframe": "15M KILLZONE",
         "direction": direction,
@@ -738,6 +712,7 @@ def analyze_session_killzone_coin(
         "df": df.tail(96).copy(),
         "projected": projected,
     }
+    return result_dict
 def analyze_smc_coin(
     session: requests.Session,
     symbol: str,
@@ -752,7 +727,6 @@ def analyze_smc_coin(
     account_balance: float = 500.0,
     direction_filter: str = "ALL",
 ) -> Optional[Dict[str, Any]]:
-    """Analyzes a single coin for SMC Golden Pocket + Liquidity setups."""
     df = fetch_klines(session, symbol, interval=timeframe, limit=210)
     if df.empty or len(df) < 60:
         return None
@@ -819,7 +793,6 @@ def analyze_smc_coin(
     imp_range = imp_high - imp_low
     if imp_range <= 0 or (imp_range / live_price) < 0.008:
         return None
-
     if direction == "LONG":
         fib_618 = imp_high - 0.618 * imp_range
         fib_786 = imp_high - 0.786 * imp_range
@@ -895,7 +868,6 @@ def analyze_smc_coin(
     abs_dist_pct = round(abs(dist_pct), 2)
     if abs_dist_pct > max_dist_pct:
         return None
-
     tp_move_pct = round((reward_dist / entry_price) * 100.0, 2)
     avg_bar_move = float((df["high"] - df["low"]).tail(20).mean())
     est_bars = max(2, int(round(reward_dist / max(avg_bar_move * 0.65, 1e-9))))
@@ -915,7 +887,7 @@ def analyze_smc_coin(
                 f"{fmt_price(zone_low)}-{fmt_price(zone_high)}. Enter LONG targeting {tp_label}."
             )
         elif in_zone:
-            entry_status = "IN ZONE — WATCH CONFIRMATION"
+            entry_status = "IN ZONE - WATCH CONFIRMATION"
             when_to_enter = (
                 f"INSIDE ZONE ({abs_dist_pct}% away): Wait for a bullish {timeframe} candle close "
                 f"or IDM sweep inside {fmt_price(zone_low)}-{fmt_price(zone_high)}."
@@ -935,7 +907,7 @@ def analyze_smc_coin(
                 f"{fmt_price(zone_low)}-{fmt_price(zone_high)}. Enter SHORT targeting {tp_label}."
             )
         elif in_zone:
-            entry_status = "IN ZONE — WATCH CONFIRMATION"
+            entry_status = "IN ZONE - WATCH CONFIRMATION"
             when_to_enter = (
                 f"INSIDE ZONE ({abs_dist_pct}% away): Wait for a bearish {timeframe} candle close "
                 f"or IDM sweep inside {fmt_price(zone_low)}-{fmt_price(zone_high)}."
@@ -964,10 +936,9 @@ def analyze_smc_coin(
 
     est_profit_usd = round(effective_notional * tp_pct_move, 2)
     est_loss_usd = round(effective_notional * sl_pct_move, 2)
-
     projected = build_projected_path(df, direction, live_price, entry_price, tp_price, bos_level)
 
-    return {
+    smc_result = {
         "symbol": symbol,
         "timeframe": timeframe.upper(),
         "direction": direction,
@@ -1003,6 +974,7 @@ def analyze_smc_coin(
         "df": df.tail(90).copy(),
         "projected": projected,
     }
+    return smc_result
 
 def run_top3_sniper_scanner(
     coins: List[str],
@@ -1019,10 +991,6 @@ def run_top3_sniper_scanner(
     direction_filter: str = "ALL",
     enforce_ny_window: bool = False,
 ) -> List[Dict[str, Any]]:
-    """
-    Scans ONLY the selected mode ('KILLZONE', '15m', '1h', or '4h'), enforces strict
-    perfection & velocity filters, and returns only the Top N (default 3) setups.
-    """
     session = make_session()
     workers = 14 if len(coins) > 60 else 8
     raw_hits: List[Dict[str, Any]] = []
@@ -1086,74 +1054,3 @@ def run_top3_sniper_scanner(
         )
     )
     return raw_hits[:top_n]
-# ==============================================================================
-# GUARANTEED EXPORTS FOR APP.PY (PREVENTS IMPORTERROR)
-# ==============================================================================
-if "DEFAULT_COINS" not in globals():
-    DEFAULT_COINS = [
-        "BTCUSDT", "ETHUSDT", "SOLUSDT", "BNBUSDT", "XRPUSDT", "DOGEUSDT",
-        "ADAUSDT", "AVAXUSDT", "SUIUSDT", "LINKUSDT", "LTCUSDT", "DOTUSDT",
-        "PEPEUSDT", "SHIBUSDT", "WIFUSDT", "ARBUSDT", "OPUSDT", "NEARUSDT",
-        "APTUSDT", "INJUSDT", "RENDERUSDT", "FETUSDT", "TONUSDT", "ATOMUSDT",
-        "UNIUSDT", "FILUSDT", "TIAUSDT", "SEIUSDT", "JUPUSDT", "AAVEUSDT",
-    ]
-
-if "get_ny_session_phase" not in globals():
-    def get_ny_session_phase() -> Dict[str, Any]:
-        now_ny = datetime.now(ZoneInfo("America/New_York"))
-        now_pkt = datetime.now(ZoneInfo("Asia/Karachi"))
-        t_ny = now_ny.time()
-        if dt_time(20, 0) <= t_ny or t_ny < dt_time(1, 0):
-            phase, active = "ASIA SESSION (Mark High & Low)", False
-            tip = "Asia is forming the range (05:00 AM – 10:00 AM PKT). Wait for London sweep."
-        elif dt_time(1, 0) <= t_ny < dt_time(7, 30):
-            phase, active = "LONDON SESSION (Watch for Sweep + FVG)", False
-            tip = "London is hunting Asian High/Low liquidity (10:00 AM – 04:30 PM PKT)."
-        elif dt_time(7, 30) <= t_ny < dt_time(12, 0):
-            phase, active = "NEW YORK KILLZONE (Prime Trade Window)", True
-            tip = "Active NY Session (04:30 PM – 09:00 PM PKT). Execute London FVG retests."
-        elif dt_time(12, 0) <= t_ny < dt_time(13, 30):
-            phase, active = "NY LUNCH (Do Nothing — Chop Zone)", False
-            tip = "NY Lunch (09:00 PM – 10:30 PM PKT): Low-volume consolidation."
-        else:
-            phase, active = "NY AFTERNOON (Review Trades)", False
-            tip = "NY Afternoon (10:30 PM – 05:00 AM PKT): Review setups."
-        return {
-            "phase": phase,
-            "is_ny_trade_window": active,
-            "ny_str": now_ny.strftime("%I:%M %p EST"),
-            "pkt_str": now_pkt.strftime("%I:%M %p PKT"),
-            "tip": tip,
-        }
-def run_multi_mode_top3_scanner(
-    coins: List[str],
-    modes: List[str],
-    require_4h_align: bool = True,
-    min_rr: float = 2.0,
-    max_dist_pct: float = 1.5,
-    min_score: int = 75,
-    top_n: int = 3,
-    margin_usd: float = 20.0,
-    leverage: int = 10,
-    risk_pct_balance: float = 2.0,
-    account_balance: float = 500.0,
-    direction_filter: str = "ALL",
-) -> Dict[str, List[Dict[str, Any]]]:
-    """Compatibility wrapper so app.py works seamlessly with either function name."""
-    grouped: Dict[str, List[Dict[str, Any]]] = {}
-    for tf in modes:
-        grouped[tf] = run_top3_sniper_scanner(
-            coins=coins,
-            mode_key=tf,
-            require_4h_align=require_4h_align,
-            min_rr=min_rr,
-            max_dist_pct=max_dist_pct,
-            min_score=min_score,
-            top_n=top_n,
-            margin_usd=margin_usd,
-            leverage=leverage,
-            risk_pct_balance=risk_pct_balance,
-            account_balance=account_balance,
-            direction_filter=direction_filter,
-        )
-    return grouped
