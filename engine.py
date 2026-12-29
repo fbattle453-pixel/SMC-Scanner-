@@ -930,7 +930,7 @@ def analyze_smc_coin(
     expiry_hours = {"15m": 3, "1h": 12, "4h": 48}.get(timeframe, 12)
     rem_hours = max(1, expiry_hours - int(round((bars_since_extreme * tf_mins) / 60.0)))
 
-        last_candle = df.iloc[-1]
+    last_candle = df.iloc[-1]
     in_zone = (zone_low * 0.997) <= live_price <= (zone_high * 1.003)
     if direction == "LONG":
         is_bull_rej = float(last_candle["close"]) > float(last_candle["open"]) and float(last_candle["low"]) <= zone_high * 1.002
