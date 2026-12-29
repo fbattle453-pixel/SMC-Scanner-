@@ -930,9 +930,9 @@ def analyze_smc_coin(
     expiry_hours = {"15m": 3, "1h": 12, "4h": 48}.get(timeframe, 12)
     rem_hours = max(1, expiry_hours - int(round((bars_since_extreme * tf_mins) / 60.0)))
 
-    last_candle = df.iloc[-1]
+        last_candle = df.iloc[-1]
     in_zone = (zone_low * 0.997) <= live_price <= (zone_high * 1.003)
-        if direction == "LONG":
+    if direction == "LONG":
         is_bull_rej = float(last_candle["close"]) > float(last_candle["open"]) and float(last_candle["low"]) <= zone_high * 1.002
         if live_price < zone_low:
             entry_status = f"RECLAIM WAIT ({abs_dist_pct}% BELOW ZONE)"
@@ -944,6 +944,7 @@ def analyze_smc_coin(
         elif live_price <= entry_price:
             entry_status = f"ENTER NOW (AT/BETTER THAN ENTRY)"
             when_to_enter = (
+
                 f"AT/BETTER THAN ENTRY ({abs_dist_pct}% discount): Live price ({fmt_price(live_price)}) is already "
                 f"at or below SMC Entry ({fmt_price(entry_price)}). Enter LONG now targeting {tp_label} (valid ~{rem_hours}h)."
             )
