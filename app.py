@@ -123,12 +123,12 @@ with st.sidebar:
     trade_style = st.radio(
         "Select Trading Style Mode",
         options=[
-            "🗽 NY Killzone (Asia -> London -> NY)",
-            "⚡ Scalp Trading (15m)",
-            "📊 Intraday SMC (1h)",
-            "🌊 Swing / Long-Term (4h)",
+            "🗽 NY Killzone (04:30 PM–09:00 PM PKT)",
+            "⚡ Scalp Trading 15m (01:00 PM–11:30 PM PKT)",
+            "📊 Intraday SMC 1h (24/7 • Best 05 PM–02 AM)",
+            "🌊 Swing / Long-Term 4h (24/7 • Every 4h)",
         ],
-        index=0,
+        index=2,
     )
 
     if "NY Killzone" in trade_style:
@@ -150,8 +150,8 @@ with st.sidebar:
     direction_filter = "LONG" if "LONG Only" in dir_choice else ("SHORT" if "SHORT Only" in dir_choice else "ALL")
 
     if mode_key == "KILLZONE":
-        enforce_ny_window = st.toggle("Strict NY Killzone Hours Only (04:30-09:00 PM PKT)", value=False)
-        require_4h = False
+        enforce_ny_window = st.toggle("Strict NY Killzone Hours Only (04:30-09:00 PM PKT)", value=True)
+        require_4h = True
     else:
         enforce_ny_window = False
         require_4h = st.toggle("Require 4H HTF Bias Alignment", value=True)
@@ -160,14 +160,14 @@ with st.sidebar:
     max_dist_pct = st.slider("Max Distance from Entry Zone (%)", min_value=0.5, max_value=3.0, value=default_dist, step=0.25)
 
     st.divider()
-    st.subheader("🌐 Market Coverage")
+    st.subheader("🌐 Binance Futures Coverage")
     market_scope = st.selectbox(
         "Coins to Scan",
         options=[
             "Starter Watchlist (30 Coins - Fast)",
             "Top 100 Market Coins (24h Vol)",
             "Top 200 Market Coins (24h Vol)",
-            "ALL Active Market Coins (~350+ Pairs)",
+            "ALL Active Binance Pairs (~160+ Pairs)",
         ],
         index=1,
     )
@@ -177,7 +177,7 @@ with st.sidebar:
         selected_coins = st.multiselect("Active Watchlist", options=all_coins, default=all_coins)
     else:
         if not st.session_state.market_coins_cache:
-            with st.spinner("Loading live market pairs..."):
+            with st.spinner("Loading Binance Futures pairs..."):
                 st.session_state.market_coins_cache = fetch_all_market_coins(limit=0)
         full_list = st.session_state.market_coins_cache
         if "Top 100" in market_scope:
@@ -186,11 +186,10 @@ with st.sidebar:
             selected_coins = full_list[:200]
         else:
             selected_coins = full_list
-        st.caption(f"Scanning **{len(selected_coins)}** live USDT pairs on **{trade_style}**.")
+        st.caption(f"Scanning **{len(selected_coins)}** Binance USDT pairs on **{trade_style}**.")
         if st.button("🔄 Refresh Market Pair List", width="stretch"):
             st.session_state.market_coins_cache = fetch_all_market_coins(limit=0)
             st.rerun()
-
     st.divider()
     st.subheader("💰 Position & Risk Sizing")
     account_balance = st.number_input("Account Balance ($)", min_value=50.0, max_value=500000.0, value=500.0, step=50.0)
@@ -234,7 +233,7 @@ def trigger_smc_scan(status_box=None):
 
     if status_box is not None:
         status_box.warning(
-            f"🎯 **SCANNING {len(selected_coins)} COINS FOR TOP {top_n_signals} {trade_style.upper()} SETUPS...** "
+            f"🎯 **SCANNING {len(selected_coins)} BINANCE COINS FOR TOP {top_n_signals} {trade_style.upper()} SETUPS...** "
             f"Filtering for Score >= {min_confluence_score}/100 & High Velocity..."
         )
 
@@ -298,19 +297,49 @@ def trigger_smc_scan(status_box=None):
 
         if new_alert and enable_sound:
             play_chime()
+def get_pkt_recommended_mode(now_pkt: datetime) -> tuple[str, str]:
+    h = now_pkt.hour + now_pkt.minute / 60.0
+    if 16.5 <= h < 21.0:
+        return (
+            "🗽 NY Killzone (04:30 PM–09:00 PM PKT)",
+            "Prime NY Killzone window active right now. Scan NY Killzone or Intraday SMC (1h).",
+        )
+    if 13.0 <= h < 23.5:
+        return (
+            "⚡ Scalp Trading 15m  OR  📊 Intraday SMC 1h",
+            "Active London/NY volume window (01:00 PM – 11:30 PM PKT). Best for 15m Scalp & 1H Intraday.",
+        )
+    return (
+        "📊 Intraday SMC 1h  OR  🌊 Swing / Long-Term 4h",
+        "Late-night / Asia hours (11:30 PM – 01:00 PM PKT). Avoid 15m/Killzone chop — use 1H or 4H.",
+    )
+
 pkt_now = get_pkt_now()
 sess_now = get_ny_session_phase()
+rec_mode_name, rec_mode_note = get_pkt_recommended_mode(pkt_now)
+
 st.title(f"🎯 Top-{top_n_signals} Sniper Scanner — {trade_style}")
 st.caption(
-    f"Scope: **{len(selected_coins)} Coins** | Min Perfection: **{min_confluence_score}/100** | "
+    f"Scope: **{len(selected_coins)} Binance Coins** | Min Perfection: **{min_confluence_score}/100** | "
     f"Filter: **{dir_choice}** | NY Time: **{sess_now['ny_str']}** | Local: **{pkt_now.strftime('%I:%M:%S %p PKT')}**"
 )
 
-if mode_key == "KILLZONE":
-    if sess_now["is_ny_trade_window"]:
-        st.success(f"🗽 **{sess_now['phase']}** — {sess_now['tip']}")
-    else:
-        st.info(f"🕒 **{sess_now['phase']}** — {sess_now['tip']}")
+with st.container(border=True):
+    st.markdown(
+        f"🕒 **Current PKT Time:** `{pkt_now.strftime('%I:%M %p PKT')}` — **Recommended Mode Right Now:** **{rec_mode_name}**  \n"
+        f"*{rec_mode_note}*"
+    )
+    b1, b2, b3, b4 = st.columns(4)
+    b1.info("**🗽 NY Killzone**\n\n`04:30 PM – 09:00 PM PKT`")
+    b2.info("**⚡ Scalp (15m)**\n\n`01:00 PM – 11:30 PM PKT`")
+    b3.success("**📊 Intraday (1h)**\n\n`24/7 (Best 05 PM–02 AM)`")
+    b4.success("**🌊 Swing (4h)**\n\n`24/7 (Check Every 4h)`")
+
+if mode_key == "KILLZONE" and not sess_now["is_ny_trade_window"]:
+    st.warning(
+        f"⚠️ **NY Killzone is CLOSED right now (`{pkt_now.strftime('%I:%M %p PKT')}`).** "
+        "Switch the sidebar radio to **📊 Intraday SMC 1h** or **🌊 Swing / Long-Term 4h**."
+    )
 
 col_btn, col_stop, col_summary, col_status = st.columns([1.15, 1.15, 2.1, 2.4])
 with col_btn:
@@ -414,6 +443,7 @@ def build_smc_chart(item: dict) -> go.Figure:
             annotation_position="top left",
             annotation_font_color="#ffd54f",
         )
+
     for fvg in item.get("fvgs", []):
         fig.add_hrect(
             y0=fvg["low"],
@@ -460,7 +490,6 @@ def build_smc_chart(item: dict) -> go.Figure:
             annotation_position="top left",
             annotation_font_color="#90caf9",
         )
-
     fig.add_hline(
         y=item["entry"],
         line_dash="solid",
@@ -512,6 +541,7 @@ def build_smc_chart(item: dict) -> go.Figure:
         ),
     )
     return fig
+
 if not res_list:
     st.warning(
         f"No setups met the strict **{min_confluence_score}/100** perfection threshold on **{trade_style}** right now. "
@@ -581,4 +611,3 @@ else:
         for idx, x in enumerate(res_list, start=1)
     ]
     st.dataframe(pd.DataFrame(summary_rows), width="stretch", hide_index=True)
-
