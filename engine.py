@@ -1062,7 +1062,7 @@ def run_top3_sniper_scanner(
                     symbol=sym,
                     timeframe=mode_key,
                     pivot_left_right=pivot_lr,
-                    require_4h_align=require_4h,
+                    require_4h_align=require_4h_align,
                     min_rr=min_rr,
                     max_dist_pct=max_dist_pct,
                     margin_usd=margin_usd,
