@@ -932,7 +932,6 @@ def analyze_smc_coin(
 
     last_candle = df.iloc[-1]
     in_zone = (zone_low * 0.997) <= live_price <= (zone_high * 1.003)
-
         if direction == "LONG":
         is_bull_rej = float(last_candle["close"]) > float(last_candle["open"]) and float(last_candle["low"]) <= zone_high * 1.002
         if live_price < zone_low:
