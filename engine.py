@@ -933,7 +933,7 @@ def analyze_smc_coin(
     last_candle = df.iloc[-1]
     in_zone = (zone_low * 0.997) <= live_price <= (zone_high * 1.003)
 
-    if direction == "LONG":
+        if direction == "LONG":
         is_bull_rej = float(last_candle["close"]) > float(last_candle["open"]) and float(last_candle["low"]) <= zone_high * 1.002
         if live_price < zone_low:
             entry_status = f"RECLAIM WAIT ({abs_dist_pct}% BELOW ZONE)"
@@ -941,6 +941,12 @@ def analyze_smc_coin(
                 f"DIPPED BELOW ZONE ({abs_dist_pct}% below entry): Do NOT place a Buy Limit above market. "
                 f"Wait for a bullish {timeframe} candle CLOSE back above {fmt_price(entry_price)} within ~{rem_hours}h "
                 f"(invalidated if {timeframe} closes below SL {fmt_price(sl_price)})."
+            )
+        elif live_price <= entry_price:
+            entry_status = f"ENTER NOW (AT/BETTER THAN ENTRY)"
+            when_to_enter = (
+                f"AT/BETTER THAN ENTRY ({abs_dist_pct}% discount): Live price ({fmt_price(live_price)}) is already "
+                f"at or below SMC Entry ({fmt_price(entry_price)}). Enter LONG now targeting {tp_label} (valid ~{rem_hours}h)."
             )
         elif in_zone and (is_bull_rej or idm["swept"]):
             entry_status = "ENTER NOW (IN GOLDEN POCKET)"
@@ -969,6 +975,12 @@ def analyze_smc_coin(
                 f"Wait for a bearish {timeframe} candle CLOSE back below {fmt_price(entry_price)} within ~{rem_hours}h "
                 f"(invalidated if {timeframe} closes above SL {fmt_price(sl_price)})."
             )
+        elif live_price >= entry_price:
+            entry_status = f"ENTER NOW (AT/BETTER THAN ENTRY)"
+            when_to_enter = (
+                f"AT/BETTER THAN ENTRY ({abs_dist_pct}% premium): Live price ({fmt_price(live_price)}) is already "
+                f"at or above SMC Entry ({fmt_price(entry_price)}). Enter SHORT now targeting {tp_label} (valid ~{rem_hours}h)."
+            )
         elif in_zone and (is_bear_rej or idm["swept"]):
             entry_status = "ENTER NOW (IN GOLDEN POCKET)"
             when_to_enter = (
@@ -987,6 +999,7 @@ def analyze_smc_coin(
                 f"PENDING PULLBACK ({abs_dist_pct}% away): Set Limit SHORT at {fmt_price(entry_price)} "
                 f"inside Golden Pocket ({fmt_price(zone_low)}-{fmt_price(zone_high)}). Cancel if unfilled in ~{rem_hours}h or if TP hits first."
             )
+
     score = 52
     score += 12 if fvgs else 0
     score += 12 if ob_zone else 0
