@@ -881,7 +881,7 @@ def analyze_smc_coin(
     if np.isnan(atr) or atr <= 0:
         atr = imp_range * 0.08
 
-        if direction == "LONG":
+    if direction == "LONG":
         structural_invalid = min(imp_low, ob_zone["low"]) if ob_zone else imp_low
         if idm["swept"] and idm["sweep_price"] is not None:
             structural_invalid = min(structural_invalid, idm["sweep_price"])
