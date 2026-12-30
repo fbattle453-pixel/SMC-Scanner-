@@ -881,20 +881,20 @@ def analyze_smc_coin(
     if np.isnan(atr) or atr <= 0:
         atr = imp_range * 0.08
 
-    if direction == "LONG":
+        if direction == "LONG":
         structural_invalid = min(imp_low, ob_zone["low"]) if ob_zone else imp_low
         if idm["swept"] and idm["sweep_price"] is not None:
             structural_invalid = min(structural_invalid, idm["sweep_price"])
-        sl_price = structural_invalid - (0.25 * atr)
+        sl_price = structural_invalid - (0.45 * atr)
         if sl_price >= entry_price:
-            sl_price = zone_low - (0.45 * atr)
+            sl_price = zone_low - (0.65 * atr)
     else:
         structural_invalid = max(imp_high, ob_zone["high"]) if ob_zone else imp_high
         if idm["swept"] and idm["sweep_price"] is not None:
             structural_invalid = max(structural_invalid, idm["sweep_price"])
-        sl_price = structural_invalid + (0.25 * atr)
+        sl_price = structural_invalid + (0.45 * atr)
         if sl_price <= entry_price:
-            sl_price = zone_high + (0.45 * atr)
+            sl_price = zone_high + (0.65 * atr)
 
     risk_dist = abs(entry_price - sl_price)
     if risk_dist <= 0:
@@ -930,35 +930,33 @@ def analyze_smc_coin(
     expiry_hours = {"15m": 3, "1h": 12, "4h": 48}.get(timeframe, 12)
     rem_hours = max(1, expiry_hours - int(round((bars_since_extreme * tf_mins) / 60.0)))
 
-    last_candle = df.iloc[-1]
+    closed_candle = df.iloc[-2]
     in_zone = (zone_low * 0.997) <= live_price <= (zone_high * 1.003)
+
     if direction == "LONG":
-        is_bull_rej = float(last_candle["close"]) > float(last_candle["open"]) and float(last_candle["low"]) <= zone_high * 1.002
+        confirmed_bull_close = (
+            float(closed_candle["close"]) > float(closed_candle["open"])
+            and float(closed_candle["low"]) <= zone_high * 1.002
+            and float(closed_candle["close"]) >= zone_low
+        )
         if live_price < zone_low:
             entry_status = f"RECLAIM WAIT ({abs_dist_pct}% BELOW ZONE)"
             when_to_enter = (
                 f"DIPPED BELOW ZONE ({abs_dist_pct}% below entry): Do NOT place a Buy Limit above market. "
-                f"Wait for a bullish {timeframe} candle CLOSE back above {fmt_price(entry_price)} within ~{rem_hours}h "
-                f"(invalidated if {timeframe} closes below SL {fmt_price(sl_price)})."
+                f"Wait for a {timeframe} candle to CLOSE above {fmt_price(entry_price)}, then enter LONG on the NEXT candle open "
+                f"(valid ~{rem_hours}h; canceled if {timeframe} closes below SL {fmt_price(sl_price)})."
             )
-        elif live_price <= entry_price:
-            entry_status = f"ENTER NOW (AT/BETTER THAN ENTRY)"
+        elif in_zone and confirmed_bull_close:
+            entry_status = "ENTER NOW (CONFIRMED CLOSE)"
             when_to_enter = (
-
-                f"AT/BETTER THAN ENTRY ({abs_dist_pct}% discount): Live price ({fmt_price(live_price)}) is already "
-                f"at or below SMC Entry ({fmt_price(entry_price)}). Enter LONG now targeting {tp_label} (valid ~{rem_hours}h)."
+                f"CONFIRMED {timeframe.upper()} REJECTION ({abs_dist_pct}% from entry): Last {timeframe} candle closed bullish inside "
+                f"{fmt_price(zone_low)}-{fmt_price(zone_high)}. Enter LONG now targeting {tp_label} (valid ~{rem_hours}h)."
             )
-        elif in_zone and (is_bull_rej or idm["swept"]):
-            entry_status = "ENTER NOW (IN GOLDEN POCKET)"
+        elif in_zone or live_price <= entry_price:
+            entry_status = "IN ZONE - WAIT CANDLE CLOSE"
             when_to_enter = (
-                f"TRIGGERED NOW ({abs_dist_pct}% from entry): Price rejected inside "
-                f"{fmt_price(zone_low)}-{fmt_price(zone_high)}. Enter LONG targeting {tp_label} (valid ~{rem_hours}h)."
-            )
-        elif in_zone:
-            entry_status = "IN ZONE - WATCH CONFIRMATION"
-            when_to_enter = (
-                f"INSIDE ZONE ({abs_dist_pct}% away): Wait for a bullish {timeframe} candle close "
-                f"inside {fmt_price(zone_low)}-{fmt_price(zone_high)} within ~{rem_hours}h."
+                f"INSIDE ZONE ({abs_dist_pct}% away): Wait for the current {timeframe} candle to CLOSE bullish inside/above "
+                f"{fmt_price(zone_low)}-{fmt_price(zone_high)}, then enter LONG on the next candle open (valid ~{rem_hours}h)."
             )
         else:
             entry_status = f"LIMIT ORDER ({abs_dist_pct}% AWAY)"
@@ -967,31 +965,29 @@ def analyze_smc_coin(
                 f"inside Golden Pocket ({fmt_price(zone_low)}-{fmt_price(zone_high)}). Cancel if unfilled in ~{rem_hours}h or if TP hits first."
             )
     else:
-        is_bear_rej = float(last_candle["close"]) < float(last_candle["open"]) and float(last_candle["high"]) >= zone_low * 0.998
+        confirmed_bear_close = (
+            float(closed_candle["close"]) < float(closed_candle["open"])
+            and float(closed_candle["high"]) >= zone_low * 0.998
+            and float(closed_candle["close"]) <= zone_high
+        )
         if live_price > zone_high:
             entry_status = f"RECLAIM WAIT ({abs_dist_pct}% ABOVE ZONE)"
             when_to_enter = (
                 f"SPIKED ABOVE ZONE ({abs_dist_pct}% above entry): Do NOT place a Sell Limit below market. "
-                f"Wait for a bearish {timeframe} candle CLOSE back below {fmt_price(entry_price)} within ~{rem_hours}h "
-                f"(invalidated if {timeframe} closes above SL {fmt_price(sl_price)})."
+                f"Wait for a {timeframe} candle to CLOSE below {fmt_price(entry_price)}, then enter SHORT on the NEXT candle open "
+                f"(valid ~{rem_hours}h; canceled if {timeframe} closes above SL {fmt_price(sl_price)})."
             )
-        elif live_price >= entry_price:
-            entry_status = f"ENTER NOW (AT/BETTER THAN ENTRY)"
+        elif in_zone and confirmed_bear_close:
+            entry_status = "ENTER NOW (CONFIRMED CLOSE)"
             when_to_enter = (
-                f"AT/BETTER THAN ENTRY ({abs_dist_pct}% premium): Live price ({fmt_price(live_price)}) is already "
-                f"at or above SMC Entry ({fmt_price(entry_price)}). Enter SHORT now targeting {tp_label} (valid ~{rem_hours}h)."
+                f"CONFIRMED {timeframe.upper()} REJECTION ({abs_dist_pct}% from entry): Last {timeframe} candle closed bearish inside "
+                f"{fmt_price(zone_low)}-{fmt_price(zone_high)}. Enter SHORT now targeting {tp_label} (valid ~{rem_hours}h)."
             )
-        elif in_zone and (is_bear_rej or idm["swept"]):
-            entry_status = "ENTER NOW (IN GOLDEN POCKET)"
+        elif in_zone or live_price >= entry_price:
+            entry_status = "IN ZONE - WAIT CANDLE CLOSE"
             when_to_enter = (
-                f"TRIGGERED NOW ({abs_dist_pct}% from entry): Price rejected inside "
-                f"{fmt_price(zone_low)}-{fmt_price(zone_high)}. Enter SHORT targeting {tp_label} (valid ~{rem_hours}h)."
-            )
-        elif in_zone:
-            entry_status = "IN ZONE - WATCH CONFIRMATION"
-            when_to_enter = (
-                f"INSIDE ZONE ({abs_dist_pct}% away): Wait for a bearish {timeframe} candle close "
-                f"inside {fmt_price(zone_low)}-{fmt_price(zone_high)} within ~{rem_hours}h."
+                f"INSIDE ZONE ({abs_dist_pct}% away): Wait for the current {timeframe} candle to CLOSE bearish inside/below "
+                f"{fmt_price(zone_low)}-{fmt_price(zone_high)}, then enter SHORT on the next candle open (valid ~{rem_hours}h)."
             )
         else:
             entry_status = f"LIMIT ORDER ({abs_dist_pct}% AWAY)"
