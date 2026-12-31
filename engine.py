@@ -616,13 +616,13 @@ def analyze_session_killzone_coin(
         atr = asian_range * 0.12
 
     if direction == "SHORT":
-        sl_price = sweep_extreme + (0.20 * atr)
+        sl_price = sweep_extreme + (0.55 * atr)
         if sl_price <= entry_price:
-            sl_price = zone_high + (0.25 * atr)
+            sl_price = zone_high + (0.65 * atr)
     else:
-        sl_price = sweep_extreme - (0.20 * atr)
+        sl_price = sweep_extreme - (0.55 * atr)
         if sl_price >= entry_price:
-            sl_price = zone_low - (0.25 * atr)
+            sl_price = zone_low - (0.65 * atr)
 
     risk_dist = abs(entry_price - sl_price)
     reward_dist = abs(target_liquidity - entry_price)
