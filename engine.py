@@ -826,11 +826,19 @@ def analyze_smc_coin(
     if direction_filter == "SHORT" and direction != "SHORT":
         return None
 
-    if require_4h_align:
+        if require_4h_align:
         if direction == "LONG" and bias_4h != "BULLISH":
             return None
         if direction == "SHORT" and bias_4h != "BEARISH":
             return None
+
+    ma_99 = float(df["close"].rolling(99).mean().iloc[-1])
+    if not np.isnan(ma_99):
+        if direction == "LONG" and live_price < ma_99:
+            return None
+        if direction == "SHORT" and live_price > ma_99:
+            return None
+
     imp_range = imp_high - imp_low
     if imp_range <= 0 or (imp_range / live_price) < 0.008:
         return None
