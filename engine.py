@@ -893,16 +893,16 @@ def analyze_smc_coin(
         structural_invalid = min(imp_low, ob_zone["low"]) if ob_zone else imp_low
         if idm["swept"] and idm["sweep_price"] is not None:
             structural_invalid = min(structural_invalid, idm["sweep_price"])
-        sl_price = structural_invalid - (0.45 * atr)
+        sl_price = structural_invalid - (0.65 * atr)
         if sl_price >= entry_price:
-            sl_price = zone_low - (0.65 * atr)
+            sl_price = zone_low - (0.85 * atr)
     else:
         structural_invalid = max(imp_high, ob_zone["high"]) if ob_zone else imp_high
         if idm["swept"] and idm["sweep_price"] is not None:
             structural_invalid = max(structural_invalid, idm["sweep_price"])
-        sl_price = structural_invalid + (0.45 * atr)
+        sl_price = structural_invalid + (0.65 * atr)
         if sl_price <= entry_price:
-            sl_price = zone_high + (0.65 * atr)
+            sl_price = zone_high + (0.85 * atr)
 
     risk_dist = abs(entry_price - sl_price)
     if risk_dist <= 0:
