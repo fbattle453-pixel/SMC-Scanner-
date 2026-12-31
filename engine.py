@@ -826,7 +826,7 @@ def analyze_smc_coin(
     if direction_filter == "SHORT" and direction != "SHORT":
         return None
 
-        if require_4h_align:
+    if require_4h_align:
         if direction == "LONG" and bias_4h != "BULLISH":
             return None
         if direction == "SHORT" and bias_4h != "BEARISH":
