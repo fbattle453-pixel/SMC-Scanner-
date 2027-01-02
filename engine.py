@@ -511,9 +511,11 @@ def analyze_session_killzone_coin(
     if enforce_ny_window and not sess_info["is_ny_trade_window"]:
         return None
 
-    df = fetch_klines(session, symbol, interval="15m", limit=140)
-    if df.empty or len(df) < 50:
+        df = fetch_klines(session, symbol, interval="15m", limit=140)
+    if df.empty or len(df) < 100:
         return None
+    ma99 = float(df["close"].rolling(99).mean().iloc[-1])
+
 
     ctx_4h = get_4h_context(session, symbol)
     bias_4h = ctx_4h["bias"]
