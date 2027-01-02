@@ -575,6 +575,11 @@ def analyze_session_killzone_coin(
         return None
     if direction == "SHORT" and bias_4h == "BULLISH":
         return None
+    # --- 99 MA Trend Filter (Matches Binance Purple MA(99)) ---
+    if direction == "LONG" and live_price < ma99:
+        return None
+    if direction == "SHORT" and live_price > ma99:
+        return None
 
     scan_df = df[df["ny_time"] >= asia_end].reset_index(drop=True)
     best_fvg: Optional[Dict[str, float]] = None
@@ -617,14 +622,15 @@ def analyze_session_killzone_coin(
     if np.isnan(atr) or atr <= 0:
         atr = asian_range * 0.12
 
-    if direction == "SHORT":
-        sl_price = sweep_extreme + (0.55 * atr)
+        if direction == "SHORT":
+        sl_price = sweep_extreme + (0.30 * atr)
         if sl_price <= entry_price:
-            sl_price = zone_high + (0.65 * atr)
+            sl_price = zone_high + (0.35 * atr)
     else:
-        sl_price = sweep_extreme - (0.55 * atr)
+        sl_price = sweep_extreme - (0.30 * atr)
         if sl_price >= entry_price:
-            sl_price = zone_low - (0.65 * atr)
+            sl_price = zone_low - (0.35 * atr)
+
 
     risk_dist = abs(entry_price - sl_price)
     reward_dist = abs(target_liquidity - entry_price)
