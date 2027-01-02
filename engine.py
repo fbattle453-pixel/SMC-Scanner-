@@ -511,7 +511,7 @@ def analyze_session_killzone_coin(
     if enforce_ny_window and not sess_info["is_ny_trade_window"]:
         return None
 
-        df = fetch_klines(session, symbol, interval="15m", limit=140)
+    df = fetch_klines(session, symbol, interval="15m", limit=140)
     if df.empty or len(df) < 100:
         return None
     ma99 = float(df["close"].rolling(99).mean().iloc[-1])
@@ -622,7 +622,7 @@ def analyze_session_killzone_coin(
     if np.isnan(atr) or atr <= 0:
         atr = asian_range * 0.12
 
-        if direction == "SHORT":
+    if direction == "SHORT":
         sl_price = sweep_extreme + (0.30 * atr)
         if sl_price <= entry_price:
             sl_price = zone_high + (0.35 * atr)
